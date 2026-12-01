@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+#
+# Optional: builds your own receiver code bundle and consumer image with Code Engine build runs and pushes them to your registry.
+# Then deploy them with: REGISTRY=<registry>/<namespace> WEBHOOK_SECRET=... ./run
+#
+# The builds run in a separate Code Engine project, so that the network-isolated consumer and receiver projects are not used for
+# building. Nothing in this script needs Docker.
+#
+# Env Vars:
+# REGISTRY: image registry and namespace to push the receiver code bundle and the consumer image to (required, defaults to
+#   icr.io/codeengine/webhook-sample where you don't have write permission).
+#   With IBM Cloud Container Registry, use the private endpoint of your region, for example
+#   private.au.icr.io/<namespace>. Use the same value for ./run.
+# BUILD_PROJECT: name of the Code Engine project that runs the builds, created if it does not exist (default: webhook-build)
+
+set -euo pipefail
+cd "$(dirname "$0")"
+
+BUILD_PROJECT=${BUILD_PROJECT:-webhook-build}
+REGISTRY=${REGISTRY:-icr.io/codeengine/webhook-sample}
+
+ibmcloud ce project get --name "$BUILD_PROJECT" > /dev/null 2>&1 || ibmcloud ce project create --name "$BUILD_PROJECT"
+ibmcloud ce project select --name "$BUILD_PROJECT"
+
+suffix=$(date +%y%m%d-%H%M%S)
+ibmcloud ce buildrun submit --name "webhook-consumer-$suffix" --source src/consumer --strategy dockerfile \
+  --image "$REGISTRY/consumer" --wait
+ibmcloud ce buildrun submit --name "webhook-receiver-$suffix" --source src/receiver --strategy codebundle-nodejs-24 \
+  --dockerfile "" --image "$REGISTRY/receiver" --wait
