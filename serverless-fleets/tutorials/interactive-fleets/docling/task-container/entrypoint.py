@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
 """
-Fleet task — interactive-docling sample (thin client, stdlib only).
+interactive-docling — fleet task (Python standard library only).
 
-The conversion itself runs in docling-serve, started once per worker by the
-prehook (../prehook.sh) and reachable at DOCLING_URL. This task:
-  1. downloads the document (https only, public addresses only, max. size)
-  2. sends it to docling-serve (POST /v1/convert/source, Markdown + JSON)
-  3. writes the results to the COS mount
+Converts one document with the worker's docling-serve (started by ../prehook.sh):
 
-Input : argv[1] = {"job_id": "j-…", "doc": <n>, "source": "https://…"}  (from the function)
-Output: ${RESULTS_DIR}/${COS_PREFIX}/jobs/<job_id>/<n>/       (RESULTS_DIR is the COS mount)
-          document.md     Markdown export                      — only on success
-          document.json   DoclingDocument (lossless structure) — only on success
-          status.json     written LAST, marks the document as finished:
-                          {"status": "completed", "pages", "bytes", …} or
-                          {"status": "failed", "error", …}
+  argv[1]  {"batch_id": "b-…", "doc": n, "url": "https://…"}       downloaded
+           {"batch_id": "b-…", "doc": n, "cos": "folder/file.pdf"}  read from the COS mount,
+                                                                    below <COS_PREFIX>/uploads/
+  output   <RESULTS_DIR>/<COS_PREFIX>/batches/<batch_id>/<n>/
+             document.md, document.json   on success
+             status.json                  always, written last: {"status": "completed" | "failed", …}
 
-The function derives the job status from which of these files exist, so the
-order (results first, status.json last) is part of the contract.
+The function reads the batch status from these files, so status.json must come last.
 """
 
 import base64
@@ -35,29 +29,33 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-RESULTS_DIR = os.environ.get("RESULTS_DIR", "/data/results")
+RESULTS_DIR = os.environ.get("RESULTS_DIR", "/data/results")  # COS mount
 COS_PREFIX = os.environ.get("COS_PREFIX", "interactive-docling").strip("/")
 DOCLING_URL = os.environ.get("DOCLING_URL", "http://host.containers.internal:5001").rstrip("/")
 CONVERT_TIMEOUT = float(os.environ.get("CONVERT_TIMEOUT", "3600"))
-MAX_DOWNLOAD_BYTES = int(os.environ.get("MAX_DOWNLOAD_MB", "100")) * 1024 * 1024
 DOWNLOAD_TIMEOUT = float(os.environ.get("DOWNLOAD_TIMEOUT", "120"))
-JOB_ID_RE = re.compile(r"^j-[0-9a-f]{32}$")
+MAX_BYTES = int(os.environ.get("MAX_DOWNLOAD_MB", "100")) * 1024 * 1024
+BATCH_ID_RE = re.compile(r"^b-[0-9a-f]{32}$")
 
 
 class ServiceUnavailable(Exception):
-    """docling-serve on this worker is not reachable — let the fleet retry the task."""
+    """docling-serve is not reachable; the fleet retries the task."""
 
 
 def log(msg: str) -> None:
     print(f"[task] {msg}", file=sys.stderr, flush=True)
 
 
+def too_large() -> ValueError:
+    return ValueError(f"document larger than {MAX_BYTES // (1024 * 1024)} MB")
+
+
 # ---------------------------------------------------------------------------
-# Download (with SSRF guard: workers run inside the VPC)
+# Input
 # ---------------------------------------------------------------------------
 
 def check_url(url: str) -> None:
-    """Allow only https URLs whose host resolves exclusively to public addresses."""
+    """Allow only https URLs whose host resolves to public addresses (the worker runs in a VPC)."""
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError(f"only https URLs are allowed: {url}")
@@ -81,23 +79,37 @@ def download(url: str, dest: Path) -> int:
     with opener.open(request, timeout=DOWNLOAD_TIMEOUT) as resp, open(dest, "wb") as fh:
         while chunk := resp.read(1024 * 1024):
             total += len(chunk)
-            if total > MAX_DOWNLOAD_BYTES:
-                raise ValueError(f"document larger than {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB")
+            if total > MAX_BYTES:
+                raise too_large()
             fh.write(chunk)
     return total
 
 
+def read_upload(key: str) -> tuple[Path, int]:
+    """Path and size of an uploaded document; the key must stay below uploads/."""
+    root = (Path(RESULTS_DIR) / COS_PREFIX / "uploads").resolve()
+    path = (root / key).resolve()
+    if root not in path.parents:
+        raise ValueError(f"cos key must stay below {COS_PREFIX}/uploads/: {key}")
+    if not path.is_file():
+        raise FileNotFoundError(f"{COS_PREFIX}/uploads/{key} not found in the bucket")
+    size = path.stat().st_size
+    if size > MAX_BYTES:
+        raise too_large()
+    return path, size
+
+
 # ---------------------------------------------------------------------------
-# Conversion via the worker's docling-serve
+# Conversion
 # ---------------------------------------------------------------------------
 
 def convert(path: Path) -> tuple[str, dict, int]:
-    """Convert one document → (markdown, DoclingDocument dict, page count)."""
+    """Convert with docling-serve → (Markdown, DoclingDocument, page count)."""
     body = json.dumps({
         "options": {"to_formats": ["md", "json"], "image_export_mode": "placeholder"},
         "sources": [{"kind": "file", "filename": path.name,
                      "base64_string": base64.b64encode(path.read_bytes()).decode()}],
-        "target": {"kind": "inbody"},  # results in the response, not as presigned URLs
+        "target": {"kind": "inbody"},
     }).encode()
     request = urllib.request.Request(f"{DOCLING_URL}/v1/convert/source", data=body, method="POST",
                                      headers={"Content-Type": "application/json"})
@@ -117,68 +129,65 @@ def convert(path: Path) -> tuple[str, dict, int]:
     return document.get("md_content") or "", content, len(content.get("pages") or {})
 
 
-# ---------------------------------------------------------------------------
-# Output
-# ---------------------------------------------------------------------------
-
-def write_atomic(path: Path, content: str) -> None:
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    try:
-        os.replace(tmp, path)  # publish atomically where the mount supports it
-    except OSError as exc:
-        log(f"WARN: rename not supported on mount ({exc}); writing in place")
-        path.write_text(content, encoding="utf-8")
-        tmp.unlink(missing_ok=True)
+def convert_source(url, key) -> tuple[str, dict, int, int]:
+    """Fetch and convert the task's document → (Markdown, DoclingDocument, pages, bytes)."""
+    if (url is None) == (key is None):
+        raise ValueError("the task needs exactly one of 'url' and 'cos'")
+    if key is not None:
+        if not isinstance(key, str):
+            raise ValueError("cos must be a string")
+        path, size = read_upload(key)
+        return *convert(path), size
+    if not isinstance(url, str):
+        raise ValueError("url must be a string")
+    suffix = Path(urllib.parse.urlsplit(url).path).suffix.lower()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"input{suffix if 1 < len(suffix) <= 6 else '.pdf'}"
+        size = download(url, path)
+        return *convert(path), size
 
 
 def main(argv: list[str]) -> int:
+    """Exit 0 when status.json was written (also for a failed document: a retry would fail
+    again). Exit 1 if docling-serve is unreachable and 2 for an invalid task; the fleet
+    retries both (--retrylimit)."""
     try:
         task = json.loads(argv[1])
-        job_id, doc, source = task["job_id"], task["doc"], task.get("source")
-    except (IndexError, ValueError, TypeError, KeyError) as exc:
-        log(f"ERROR: argv[1] must be a JSON object with job_id, doc, source: {exc}")
+        batch_id, doc = task["batch_id"], task["doc"]
+        url, key = task.get("url"), task.get("cos")
+    except (IndexError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        log(f"ERROR: argv[1] must be a JSON object with batch_id, doc and url or cos: {exc}")
         return 2
-    if not isinstance(job_id, str) or not JOB_ID_RE.match(job_id) \
-            or not isinstance(doc, int) or isinstance(doc, bool) or not 0 <= doc < 10000:
-        log(f"ERROR: invalid job_id {job_id!r} or doc {doc!r}")
-        return 2  # nowhere safe to write a result
+    if not (isinstance(batch_id, str) and BATCH_ID_RE.match(batch_id)
+            and type(doc) is int and 0 <= doc < 10000):
+        log(f"ERROR: invalid batch_id {batch_id!r} or doc {doc!r}")
+        return 2  # no safe place for a status.json
 
-    out_dir = Path(RESULTS_DIR) / COS_PREFIX / "jobs" / job_id / str(doc)
+    out_dir = Path(RESULTS_DIR) / COS_PREFIX / "batches" / batch_id / str(doc)
     out_dir.mkdir(parents=True, exist_ok=True)
-    log(f"job {job_id} doc {doc}: {source}")
+    source = {"cos": key} if key is not None else {"url": url}
+    status = {"batch_id": batch_id, "doc": doc, **source}
+    log(f"batch {batch_id} doc {doc}: {source}")
     started = time.monotonic()
-    status: dict = {"job_id": job_id, "doc": doc, "source": source}
     try:
-        if not isinstance(source, str):
-            raise ValueError("source must be a URL string")
-        suffix = Path(urllib.parse.urlsplit(source).path).suffix.lower()
-        with tempfile.TemporaryDirectory() as tmp:
-            local = Path(tmp) / f"input{suffix if 1 < len(suffix) <= 6 else '.pdf'}"
-            size = download(source, local)
-            log(f"downloaded {size} bytes, converting via {DOCLING_URL}")
-            markdown, document, pages = convert(local)
-        write_atomic(out_dir / "document.md", markdown)
-        write_atomic(out_dir / "document.json", json.dumps(document))
+        markdown, document, pages, size = convert_source(url, key)
+        (out_dir / "document.md").write_text(markdown, encoding="utf-8")
+        (out_dir / "document.json").write_text(json.dumps(document), encoding="utf-8")
         status.update(status="completed", pages=pages, bytes=size)
     except ServiceUnavailable as exc:
-        # Not the document's fault: exit != 0 without a status, so the fleet retries.
         log(f"ERROR: {exc}")
         return 1
-    except Exception as exc:  # noqa: BLE001 — every failure must reach the caller
+    except Exception as exc:  # noqa: BLE001 — every document error is reported in status.json
         log(f"ERROR: {exc!r}")
-        for name in ("document.md", "document.json"):  # leftovers of an earlier attempt
+        for name in ("document.md", "document.json"):  # results of an earlier attempt
             (out_dir / name).unlink(missing_ok=True)
         status.update(status="failed", error=f"{type(exc).__name__}: {exc}")
-    status["duration_s"] = round(time.monotonic() - started, 1)
-    status["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    status["processing_node"] = socket.gethostname()
 
-    write_atomic(out_dir / "status.json", json.dumps(status, indent=2))
-    log(f"wrote {out_dir}/status.json status={status['status']} in {status['duration_s']}s")
-    # Exit 0 even for status=failed: the failure is reported to the caller and a
-    # fleet retry would only repeat it. Crashes and an unreachable docling-serve
-    # exit != 0 and are retried by the fleet (--retrylimit).
+    status.update(duration_s=round(time.monotonic() - started, 1),
+                  finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  processing_node=socket.gethostname())
+    (out_dir / "status.json").write_text(json.dumps(status, indent=2), encoding="utf-8")
+    log(f"{status['status']} in {status['duration_s']}s")
     return 0
 
 

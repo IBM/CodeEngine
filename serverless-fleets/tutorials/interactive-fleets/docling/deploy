@@ -1,46 +1,44 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
-# deploy — build, provision and deploy interactive-docling (idempotent).
+# deploy — build and deploy interactive-docling (idempotent).
 #
-#   1. Build the small task image (tag = content hash of task-container/)
-#   2. Create the fleet "<NAME_PREFIX>-<hash>" unless it already exists. Its worker
-#      prehook (prehook.sh) starts docling-serve once per worker.
+#   1. Task image, tagged with the hash of task-container/
+#   2. Fleet "<NAME_PREFIX>-<hash of image and prehook>"; its prehook starts
+#      docling-serve once per worker
 #   3. Trusted profile + IAM policies for the function
-#   4. API token secret + Code Engine Function (code bundle built from function/)
-#   5. Delete fleets of previous deployments
+#   4. API token secret + function (inline code from function/__main__.py)
+#   5. Delete fleets of earlier deployments
 #
-# Re-running without changes in task-container/, prehook.sh or the Docling settings
-# reuses image and fleet.
-# Usage:  export ICR_NAMESPACE=<namespace>; ./deploy
-# All options: see README.md ("Deploy options").
+# Image and fleet are reused while task-container/, prehook.sh and the Docling
+# settings are unchanged.
+#
+# Usage:   export ICR_NAMESPACE=<namespace>; ./deploy
+# Options: README.md, "Deploy options"
 # ---------------------------------------------------------------------------
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-# ── Configuration ────────────────────────────────────────────────────────────
 [[ -n "${ICR_NAMESPACE:-}" ]] || die "ICR_NAMESPACE is required: export ICR_NAMESPACE=<your-icr-namespace>"
-
 REGISTRY_SECRET="${REGISTRY_SECRET:-ce-auto-icr-private-eu-de}"
 TASKS_STATE_STORE="${TASKS_STATE_STORE:-fleet-task-store}"
 SUBNETPOOL="${SUBNETPOOL:-fleet-subnetpool}"
-# docling-serve runs once per worker (prehook). The task itself is a thin client, so
-# FLEET_CPU/FLEET_MEMORY are slots: 24-vCPU worker / 12 vCPU per task = 2 documents
-# converted in parallel per worker, each with 12 Docling threads (as in tutorials/docling).
+# A task is a thin client; FLEET_CPU only decides how many tasks share a worker
+# (24 vCPU / 12 = 2). docling-serve converts DOCLING_WORKERS documents in parallel.
 FLEET_WORKER_PROFILE="${FLEET_WORKER_PROFILE:-mx3d-24x240}"
 FLEET_CPU="${FLEET_CPU:-12}"
 FLEET_MEMORY="${FLEET_MEMORY:-4G}"
-DOCLING_IMAGE="${DOCLING_IMAGE:-quay.io/docling-project/docling-serve-cpu:v1.40.0}"  # GPU: …/docling-serve:v1.40.0
-DOCLING_WORKERS="${DOCLING_WORKERS:-2}"                 # parallel conversions in docling-serve = tasks per worker
-DOCLING_THREADS="${DOCLING_THREADS:-${FLEET_CPU}}"      # threads per conversion
-DOCLING_MAX_SYNC_WAIT="${DOCLING_MAX_SYNC_WAIT:-3600}"  # max. seconds per document
 FLEET_MAX_SCALE="${FLEET_MAX_SCALE:-4}"
 FLEET_MIN_SCALE="${FLEET_MIN_SCALE:-0}"
 FLEET_SCALE_DOWN_DELAY="${FLEET_SCALE_DOWN_DELAY:-300}"
 FLEET_RETRYLIMIT="${FLEET_RETRYLIMIT:-2}"
-FN_RUNTIME="${FN_RUNTIME:-python-3.13}"                 # list available ones: ibmcloud ce fn runtimes --all
-MAX_EXECUTION_TIME="${MAX_EXECUTION_TIME:-120}"         # function limit (seconds)
+DOCLING_IMAGE="${DOCLING_IMAGE:-quay.io/docling-project/docling-serve-cpu:v1.40.0}"
+DOCLING_WORKERS="${DOCLING_WORKERS:-2}"
+DOCLING_THREADS="${DOCLING_THREADS:-${FLEET_CPU}}"
+DOCLING_MAX_SYNC_WAIT="${DOCLING_MAX_SYNC_WAIT:-3600}"
+FN_RUNTIME="${FN_RUNTIME:-python-3.15}"
+MAX_EXECUTION_TIME="${MAX_EXECUTION_TIME:-120}"
 MAX_DOCUMENTS="${MAX_DOCUMENTS:-100}"
 COS_ENDPOINT="${COS_ENDPOINT:-}"
 COS_INSTANCE_GUID="${COS_INSTANCE_GUID:-}"
@@ -56,105 +54,95 @@ FLEET_IMAGE="${ICR_REGISTRY}/${ICR_NAMESPACE}/${IMAGE_REPO}:${IMAGE_TAG}"
 PREHOOK=$(sed -e "s|@DOCLING_IMAGE@|${DOCLING_IMAGE}|g" -e "s|@DOCLING_WORKERS@|${DOCLING_WORKERS}|g" \
               -e "s|@DOCLING_THREADS@|${DOCLING_THREADS}|g" -e "s|@DOCLING_MAX_SYNC_WAIT@|${DOCLING_MAX_SYNC_WAIT}|g" \
               "${SCRIPT_DIR}/prehook.sh")
-# The fleet name covers everything baked into the fleet: task image, prehook and its settings.
-FLEET_HASH=$( { echo "${IMAGE_TAG}"; echo "${PREHOOK}"; } | shasum | cut -c1-8)
-FLEET_NAME="${NAME_PREFIX}-${FLEET_HASH}"
+FLEET_NAME="${NAME_PREFIX}-$( { echo "${IMAGE_TAG}"; echo "${PREHOOK}"; } | shasum | cut -c1-8)"
 
-# ── Results bucket (from the output PDS) ─────────────────────────────────────
+own_fleet_id() { list_own_fleets | awk -v n="${FLEET_NAME}" '$1 == n {print $2; exit}'; }
+
 if [[ -z "${COS_BUCKET:-}" || -z "${COS_ENDPOINT}" ]]; then
   resolve_results_bucket
   COS_ENDPOINT="${COS_ENDPOINT:-https://s3.direct.${COS_REGION}.cloud-object-storage.appdomain.cloud}"
 fi
-msg "Results: ${COS_ENDPOINT}/${COS_BUCKET}/${COS_PREFIX}/jobs/"
+msg "Bucket: ${COS_ENDPOINT}/${COS_BUCKET}/${COS_PREFIX}/"
 
 # ── 1+2. Image and fleet ─────────────────────────────────────────────────────
 step "1/5  Task image ${FLEET_IMAGE}"
-FLEET_ID=$(list_own_fleets | awk -v n="${FLEET_NAME}" '$1 == n {print $2; exit}')
+FLEET_ID=$(own_fleet_id)
 if [[ -n "${FLEET_ID}" ]]; then
-  ok "Fleet with this image and prehook already exists (${FLEET_ID}) — skipping build and fleet creation"
+  ok "Fleet ${FLEET_NAME} exists (${FLEET_ID}) — skipping build and fleet creation"
 else
   BUILDRUN="${BUILDRUN_PREFIX}${IMAGE_TAG}"
-  ibmcloud ce buildrun delete --name "${BUILDRUN}" --force --ignore-not-found >/dev/null  # leftover from an aborted run
+  ibmcloud ce buildrun delete --name "${BUILDRUN}" --force --ignore-not-found >/dev/null  # left over from an aborted run
   ibmcloud ce buildrun submit --name "${BUILDRUN}" --source "${SCRIPT_DIR}/task-container" \
     --image "${FLEET_IMAGE}" --registry-secret "${REGISTRY_SECRET}" --strategy dockerfile --wait
-  ok "Image built: ${FLEET_IMAGE}"
+  ok "Image built"
 
-  step "2/5  Creating fleet '${FLEET_NAME}'"
-  FLEET_ARGS=(
-    --name "${FLEET_NAME}"
-    --image "${FLEET_IMAGE}"
-    --registry-secret "${REGISTRY_SECRET}"
-    --tasks-state-store "${TASKS_STATE_STORE}"
-    --subnetpool-name "${SUBNETPOOL}"
-    --mount-data-store "/data/results=${OUTPUT_STORE}"
-    --env "COS_PREFIX=${COS_PREFIX}"
-    --env "CONVERT_TIMEOUT=$(( DOCLING_MAX_SYNC_WAIT + 60 ))"   # a bit longer than docling-serve waits
-    # Worker prehook: pulls docling-serve (~2.3 GB) and loads the models → allow 30 min.
-    --env "__CE_INTERNAL_HOOK_AFTER_STARTUP=${PREHOOK}"
-    --env "__CE_INTERNAL_HOOK_AFTER_STARTUP_RETRY_LIMIT=3"
-    --env "__CE_INTERNAL_HOOK_AFTER_STARTUP_MAX_EXECUTION_TIME=30m"
-    --scale-max "${FLEET_MAX_SCALE}"
-    --scale-min "${FLEET_MIN_SCALE}"
-    --scale-down-delay "${FLEET_SCALE_DOWN_DELAY}"
-    --retrylimit "${FLEET_RETRYLIMIT}"
-    --cpu "${FLEET_CPU}"
-    --memory "${FLEET_MEMORY}"
+  step "2/5  Fleet ${FLEET_NAME}"
+  ibmcloud ce fleet create \
+    --name "${FLEET_NAME}" \
+    --image "${FLEET_IMAGE}" \
+    --registry-secret "${REGISTRY_SECRET}" \
+    --tasks-state-store "${TASKS_STATE_STORE}" \
+    --subnetpool-name "${SUBNETPOOL}" \
+    --mount-data-store "/data/results=${OUTPUT_STORE}" \
+    --env "COS_PREFIX=${COS_PREFIX}" \
+    --env "CONVERT_TIMEOUT=$(( DOCLING_MAX_SYNC_WAIT + 60 ))" \
+    --env "__CE_INTERNAL_HOOK_AFTER_STARTUP=${PREHOOK}" \
+    --env "__CE_INTERNAL_HOOK_AFTER_STARTUP_RETRY_LIMIT=3" \
+    --env "__CE_INTERNAL_HOOK_AFTER_STARTUP_MAX_EXECUTION_TIME=30m" \
+    --scale-max "${FLEET_MAX_SCALE}" \
+    --scale-min "${FLEET_MIN_SCALE}" \
+    --scale-down-delay "${FLEET_SCALE_DOWN_DELAY}" \
+    --retrylimit "${FLEET_RETRYLIMIT}" \
+    --cpu "${FLEET_CPU}" \
+    --memory "${FLEET_MEMORY}" \
     --worker-profile "${FLEET_WORKER_PROFILE}"
-  )
-  ibmcloud ce fleet create "${FLEET_ARGS[@]}"
-  FLEET_ID=$(list_own_fleets | awk -v n="${FLEET_NAME}" '$1 == n {print $2; exit}')
-  [[ -n "${FLEET_ID}" ]] || die "Fleet '${FLEET_NAME}' was created but its ID could not be found via 'ibmcloud ce fleet list'."
-  ok "Fleet created: ${FLEET_NAME} (${FLEET_ID})"
+  FLEET_ID=$(own_fleet_id)
+  [[ -n "${FLEET_ID}" ]] || die "Fleet ${FLEET_NAME} not found after creation"
+  ok "Fleet created (${FLEET_ID})"
 fi
 
 # ── 3. Trusted profile ───────────────────────────────────────────────────────
-# The function exchanges its compute resource token for an IAM token of this profile.
-step "3/5  Trusted profile '${TRUSTED_PROFILE_NAME}'"
+# The function exchanges its compute resource token for an IAM token of this profile:
+# Writer on the project (add_tasks), Content Reader + Object Writer on the bucket.
+step "3/5  Trusted profile ${TRUSTED_PROFILE_NAME}"
 if [[ "${SKIP_PROFILE}" == "1" ]]; then
-  warn "SKIP_PROFILE=1 — assuming the profile, its link and policies already exist"
+  warn "SKIP_PROFILE=1 — assuming profile, link and policies exist"
 else
   CE_PROJECT_NAME=$(ibmcloud ce project current --output json | jq -r '.name')
   CE_PROJECT_JSON=$(ibmcloud ce project get --name "${CE_PROJECT_NAME}" --output json)
   CE_PROJECT_CRN=$(jq -r '.crn // empty' <<<"${CE_PROJECT_JSON}")
   CE_PROJECT_GUID=$(jq -r '.guid // empty' <<<"${CE_PROJECT_JSON}")
-  [[ -n "${CE_PROJECT_CRN}" && -n "${CE_PROJECT_GUID}" ]] || die "Could not read CRN/GUID of project '${CE_PROJECT_NAME}'."
+  [[ -n "${CE_PROJECT_CRN}" && -n "${CE_PROJECT_GUID}" ]] || die "Could not read CRN/GUID of project ${CE_PROJECT_NAME}"
 
-  # IAM policies need the GUID of the COS instance (not its CRN).
-  if [[ -z "${COS_INSTANCE_GUID}" ]]; then
-    if [[ -n "${COS_INSTANCE_NAME}" ]]; then
-      COS_INSTANCE_GUID=$(ibmcloud resource service-instance "${COS_INSTANCE_NAME}" --output json | jq -r '.[0].guid // empty')
-    else
-      COS_INSTANCES=$(ibmcloud resource service-instances --service-name cloud-object-storage --output json)
-      [[ $(jq 'length' <<<"${COS_INSTANCES}") == "1" ]] && COS_INSTANCE_GUID=$(jq -r '.[0].guid' <<<"${COS_INSTANCES}")
-    fi
+  if [[ -z "${COS_INSTANCE_GUID}" && -n "${COS_INSTANCE_NAME}" ]]; then
+    COS_INSTANCE_GUID=$(ibmcloud resource service-instance "${COS_INSTANCE_NAME}" --output json | jq -r '.[0].guid // empty')
+  elif [[ -z "${COS_INSTANCE_GUID}" ]]; then
+    COS_INSTANCES=$(ibmcloud resource service-instances --service-name cloud-object-storage --output json)
+    [[ $(jq 'length' <<<"${COS_INSTANCES}") == "1" ]] && COS_INSTANCE_GUID=$(jq -r '.[0].guid' <<<"${COS_INSTANCES}")
   fi
   [[ "${COS_INSTANCE_GUID}" == crn:* ]] && COS_INSTANCE_GUID=$(cut -d: -f8 <<<"${COS_INSTANCE_GUID}")
-  [[ -n "${COS_INSTANCE_GUID}" ]] \
-    || die "Could not determine the COS instance of bucket '${COS_BUCKET}'. Set COS_INSTANCE_NAME or COS_INSTANCE_GUID."
+  [[ -n "${COS_INSTANCE_GUID}" ]] || die "COS instance of bucket ${COS_BUCKET} unknown. Set COS_INSTANCE_NAME or COS_INSTANCE_GUID."
 
   ibmcloud iam trusted-profile "${TRUSTED_PROFILE_NAME}" >/dev/null 2>&1 \
     || ibmcloud iam trusted-profile-create "${TRUSTED_PROFILE_NAME}"
 
   LINK_NAME="ce-fn-${FN_NAME}"
-  if ! ibmcloud iam trusted-profile-links "${TRUSTED_PROFILE_NAME}" --output json \
-       | jq -e --arg n "${LINK_NAME}" 'any(.[]?; .name == $n)' >/dev/null; then
+  LINKS=$(ibmcloud iam trusted-profile-links "${TRUSTED_PROFILE_NAME}" --output json)
+  if ! jq -e --arg n "${LINK_NAME}" 'any(.[]?; .name == $n)' <<<"${LINKS}" >/dev/null; then
     ibmcloud iam trusted-profile-link-create "${TRUSTED_PROFILE_NAME}" --name "${LINK_NAME}" \
       --cr-type CE --link-crn "${CE_PROJECT_CRN}" \
       --link-component-type function --link-component-name "${FN_NAME}"
   fi
 
   POLICIES=$(ibmcloud iam trusted-profile-policies "${TRUSTED_PROFILE_NAME}" --output json)
-  has_policy() {  # role, resource attribute value
+  has_policy() {  # <role> <resource attribute value>
     jq -e --arg r "$1" --arg v "$2" \
       'any(.[]?; ([.roles[]?.display_name] | index($r)) != null and ([.resources[]?.attributes[]?.value] | index($v)) != null)' \
       <<<"${POLICIES}" >/dev/null
   }
-  # Writer on the project: add_tasks. Content Reader: list + read results.
-  # Object Writer: the function writes the job manifest.
   has_policy "Writer" "${CE_PROJECT_GUID}" || ibmcloud iam trusted-profile-policy-create "${TRUSTED_PROFILE_NAME}" \
     --roles Writer --service-name codeengine --service-instance "${CE_PROJECT_GUID}"
-  # IAM allows only one policy per subject + resource, so both bucket roles go into one
-  # policy. An existing bucket policy (e.g. with only one of the roles) is updated.
+  # IAM allows one policy per subject and resource, so both bucket roles share one policy.
   COS_POLICY_ARGS=(--roles "Content Reader,Object Writer" --service-name cloud-object-storage
                    --service-instance "${COS_INSTANCE_GUID}" --resource-type bucket --resource "${COS_BUCKET}")
   COS_POLICY_ID=$(jq -r --arg b "${COS_BUCKET}" \
@@ -169,20 +157,15 @@ else
 fi
 
 # ── 4. API token + function ──────────────────────────────────────────────────
-step "4/5  Function '${FN_NAME}'"
+step "4/5  Function ${FN_NAME}"
 if ! ibmcloud ce secret get --name "${AUTH_SECRET_NAME}" >/dev/null 2>&1; then
-  msg "Creating API token secret '${AUTH_SECRET_NAME}'"
   ibmcloud ce secret create --name "${AUTH_SECRET_NAME}" --from-literal "API_TOKEN=$(openssl rand -hex 32)" >/dev/null
 fi
 
-# The function is built into a code bundle image (tag = content hash of function/).
-FN_TAG=$(cat "${SCRIPT_DIR}/function/__main__.py" | shasum | cut -c1-8)
-FN_BUNDLE="${ICR_REGISTRY}/${ICR_NAMESPACE}/${FN_IMAGE_REPO}:${FN_TAG}"
 FN_ARGS=(
   --name "${FN_NAME}"
   --runtime "${FN_RUNTIME}"
-  --code-bundle "${FN_BUNDLE}"
-  --code-bundle-secret "${REGISTRY_SECRET}"
+  --inline-code "${SCRIPT_DIR}/function/__main__.py"
   --maxexecutiontime "${MAX_EXECUTION_TIME}"
   --trusted-profiles-enabled=true
   --env "FLEET_ID=${FLEET_ID}"
@@ -192,22 +175,16 @@ FN_ARGS=(
   --env "COS_PREFIX=${COS_PREFIX}"
   --env "MAX_DOCUMENTS=${MAX_DOCUMENTS}"
 )
-FN_BUILD_ARGS=(--build-source "${SCRIPT_DIR}/function" --build-timeout 900)
 if FN_JSON=$(ibmcloud ce fn get --name "${FN_NAME}" --output json 2>/dev/null); then
   grep -q "\"${AUTH_SECRET_NAME}\"" <<<"${FN_JSON}" || FN_ARGS+=(--env-from-secret "${AUTH_SECRET_NAME}")
-  if grep -q "\"${FN_BUNDLE}\"" <<<"${FN_JSON}"; then
-    ok "Code bundle ${FN_BUNDLE} is current — skipping the build"
-  else
-    FN_ARGS+=("${FN_BUILD_ARGS[@]}")
-  fi
   ibmcloud ce fn update "${FN_ARGS[@]}"
 else
-  ibmcloud ce fn create "${FN_ARGS[@]}" "${FN_BUILD_ARGS[@]}" --env-from-secret "${AUTH_SECRET_NAME}"
+  ibmcloud ce fn create "${FN_ARGS[@]}" --env-from-secret "${AUTH_SECRET_NAME}"
 fi
 FN_ENDPOINT=$(ibmcloud ce fn get --name "${FN_NAME}" --output json | jq -r '.endpoint // empty')
 
-# ── 5. Old fleets ────────────────────────────────────────────────────────────
-step "5/5  Fleets of previous deployments"
+# ── 5. Fleets of earlier deployments ─────────────────────────────────────────
+step "5/5  Fleets of earlier deployments"
 OLD_FLEETS=$(list_own_fleets | awk -v n="${FLEET_NAME}" '$1 != n')
 if [[ -z "${OLD_FLEETS}" ]]; then
   ok "None"
@@ -219,18 +196,14 @@ else
   done <<<"${OLD_FLEETS}"
 fi
 
-# ── Done ─────────────────────────────────────────────────────────────────────
 echo
-ok "interactive-docling deployed"
-msg "Fleet:    ${FLEET_NAME} (${FLEET_ID})"
-msg "Function: ${FN_NAME}  ${FN_ENDPOINT}"
+ok "Deployed — fleet ${FLEET_NAME} (${FLEET_ID}), function ${FN_ENDPOINT}"
 cat <<EOF
 
   export FN_URL=${FN_ENDPOINT}
   export API_TOKEN=\$(ibmcloud ce secret get --name ${AUTH_SECRET_NAME} --decode --output json | jq -r .data.API_TOKEN)
-  curl -s -X POST "\$FN_URL/jobs" -H "Authorization: Bearer \$API_TOKEN" \\
-       -H 'Content-Type: application/json' -d '{"documents": ["https://arxiv.org/pdf/2206.01062"]}' | jq .
+  curl -s -X POST "\$FN_URL/batches" -H "Authorization: Bearer \$API_TOKEN" \\
+       -H 'Content-Type: application/json' -d '{"documents_url": ["https://arxiv.org/pdf/2206.01062"]}' | jq .
 
   ./test         # end-to-end check through the function
-  ./test-fleet   # fleet only, bypassing the function
 EOF

@@ -1,0 +1,69 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# upload — copy local documents with rclone to <COS_PREFIX>/uploads/ in the bucket
+#          and print the matching request body for POST /batches on stdout.
+#
+#   ./upload a.pdf b.pdf
+#   ./upload ../../../data/input/docling/pdfs     # the files of a directory
+#   ./upload --folder reports/2026 *.pdf          # → uploads/reports/2026/<name>
+#   ./upload *.pdf | curl -s -X POST "$FN_URL/batches" -H "Authorization: Bearer $API_TOKEN" \
+#                         -H 'Content-Type: application/json' -d @-
+#
+# rclone uses the config of init-fleet-sandbox (.rclone_<resource-group>.conf in
+# serverless-fleets/, remote "s3"); set RCLONE_CONFIG_FILE / RCLONE_REMOTE to
+# override. Existing objects with the same key are overwritten.
+# ---------------------------------------------------------------------------
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
+usage() { echo "Usage: ./upload [--folder <folder>] <file|directory>..." >&2; exit "$1"; }
+
+FOLDER=""
+SOURCES=()
+while (( $# > 0 )); do
+  case "$1" in
+    -f|--folder) [[ $# -ge 2 ]] || usage 1; FOLDER="${2#/}"; FOLDER="${FOLDER%/}"; shift 2 ;;
+    -h|--help)   usage 0 ;;
+    -*)          die "Unknown option: $1" ;;
+    *)           SOURCES+=("$1"); shift ;;
+  esac
+done
+(( ${#SOURCES[@]} > 0 )) || usage 1
+[[ "/${FOLDER}/" != *"/../"* && "/${FOLDER}/" != *"/./"* && "${FOLDER}" != *"//"* ]] \
+  || die "--folder must be a relative path like 'reports/2026'"
+require_tools rclone jq
+
+FILES=()
+for src in "${SOURCES[@]}"; do
+  if [[ -d "${src}" ]]; then
+    while IFS= read -r -d '' f; do FILES+=("$f"); done \
+      < <(find "${src}" -maxdepth 1 -type f ! -name '.*' -print0 | sort -z)
+  elif [[ -f "${src}" ]]; then
+    FILES+=("${src}")
+  else
+    die "Not a file or directory: ${src}"
+  fi
+done
+(( ${#FILES[@]} > 0 )) || die "No files in: ${SOURCES[*]}"
+
+RCLONE_REMOTE="${RCLONE_REMOTE:-s3}"
+if [[ -z "${RCLONE_CONFIG_FILE:-}" ]]; then
+  RESOURCE_GROUP=$(ibmcloud target --output json | jq -r '.resource_group.name // empty')
+  [[ -n "${RESOURCE_GROUP}" ]] || die "No resource group targeted (ibmcloud target -g <group>); or set RCLONE_CONFIG_FILE"
+  RCLONE_CONFIG_FILE="$(cd "${SCRIPT_DIR}/../../.." && pwd)/.rclone_${RESOURCE_GROUP}.conf"
+fi
+[[ -f "${RCLONE_CONFIG_FILE}" ]] || die "${RCLONE_CONFIG_FILE} not found. Run init-fleet-sandbox or set RCLONE_CONFIG_FILE."
+[[ -n "${COS_BUCKET:-}" ]] || resolve_results_bucket
+
+KEYS=()
+for f in "${FILES[@]}"; do
+  key="${FOLDER:+${FOLDER}/}$(basename -- "$f")"
+  rclone --config "${RCLONE_CONFIG_FILE}" copyto "$f" "${RCLONE_REMOTE}:${COS_BUCKET}/${COS_PREFIX}/uploads/${key}" \
+    || die "Upload of $f failed"
+  ok "${COS_BUCKET}/${COS_PREFIX}/uploads/${key}" >&2
+  KEYS+=("${key}")
+done
+
+printf '%s\n' "${KEYS[@]}" | jq -R . | jq -cs '{documents_cos: .}'

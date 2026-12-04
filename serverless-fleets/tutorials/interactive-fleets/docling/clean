@@ -3,9 +3,8 @@
 # clean — delete everything ./deploy created.
 #
 #   function, API token secret, fleets "<NAME_PREFIX>-<hash>", buildruns
-#   "<NAME_PREFIX>-build-*", trusted profile (incl. links/policies) and,
-#   with --images, all tags of the task image and function code bundle in ICR.
-#   Results in COS are kept (see README → "Result retention").
+#   "<NAME_PREFIX>-build-*", trusted profile and, with --images, all tags of the
+#   task image. The bucket content stays (README, "Retention").
 #
 # Usage: ./clean [-y] [--images]
 # ---------------------------------------------------------------------------
@@ -32,7 +31,7 @@ require_ce_project
 FAILURES=0
 
 # confirm_and_run "<description>" cmd args...
-# Loops below read their lists from fd 4, so stdin stays the terminal for this prompt.
+# The loops read their lists from fd 4, so stdin stays free for the prompt.
 confirm_and_run() {
   local description="$1"; shift
   echo
@@ -81,11 +80,9 @@ else
 fi
 
 if [[ "${DELETE_IMAGES}" == "1" ]]; then
-  step "Task images and function code bundles"
+  step "Task images"
   [[ -n "${ICR_NAMESPACE:-}" ]] || die "ICR_NAMESPACE must be set to delete images"
-  IMAGES=$(for repo in "${IMAGE_REPO}" "${FN_IMAGE_REPO}"; do
-    ibmcloud cr image-list --restrict "${ICR_NAMESPACE}/${repo}" --format '{{ .Repository }}:{{ .Tag }}'
-  done)
+  IMAGES=$(ibmcloud cr image-list --restrict "${ICR_NAMESPACE}/${IMAGE_REPO}" --format '{{ .Repository }}:{{ .Tag }}')
   while read -r -u 4 image; do
     [[ -n "${image}" ]] || continue
     confirm_and_run "Delete image '${image}'" ibmcloud cr image-rm "${image}"

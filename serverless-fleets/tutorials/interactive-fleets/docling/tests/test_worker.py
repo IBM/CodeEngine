@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-JOB = "j-" + "c" * 32
+BATCH = "b-" + "c" * 32
 
 
 def load_worker(results_dir):
@@ -38,11 +38,12 @@ class WorkerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.worker = load_worker(self.tmp.name)
-        self.out = pathlib.Path(self.tmp.name) / "prefix" / "jobs" / JOB / "0"
+        self.out = pathlib.Path(self.tmp.name) / "prefix" / "batches" / BATCH / "0"
+        self.uploads = pathlib.Path(self.tmp.name) / "prefix" / "uploads"
 
-    def run_task(self, source="https://a.test/a.pdf", convert=None, download=fake_download, **task):
+    def run_task(self, convert=None, download=fake_download, **task):
         convert = convert or (lambda path: ("# Hello\n", {"schema_name": "DoclingDocument"}, 3))
-        args = {"job_id": JOB, "doc": 0, "source": source, **task}
+        args = {"batch_id": BATCH, "doc": 0, **(task or {"url": "https://a.test/a.pdf"})}
         with mock.patch.object(self.worker, "download", download), mock.patch.object(self.worker, "convert", convert):
             return self.worker.main(["x", json.dumps(args)])
 
@@ -73,21 +74,56 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([p.name for p in self.out.iterdir()], ["status.json"])
 
     def test_invalid_source_is_reported(self):
-        self.run_task(source=None)
-        self.assertEqual(self.status()["status"], "failed")
+        for task in ({"url": None}, {"url": 42}, {"cos": 42}, {"cos": "a.pdf", "url": "https://a.test/a.pdf"}):
+            with self.subTest(task=task):
+                self.run_task(**task)
+                self.assertEqual(self.status()["status"], "failed")
+
+    def test_cos_document_is_read_from_the_mount(self):
+        (self.uploads / "dir").mkdir(parents=True)
+        (self.uploads / "dir" / "b c.pdf").write_bytes(b"%PDF-1.7 uploaded")
+        seen = []
+
+        def convert(path):
+            seen.append((path.name, path.read_bytes()))
+            return "# Up\n", {"schema_name": "DoclingDocument"}, 1
+
+        def no_download(url, dest):
+            raise AssertionError("cos documents must not be downloaded")
+
+        self.assertEqual(self.run_task(convert=convert, download=no_download, cos="dir/b c.pdf"), 0)
+        self.assertEqual(seen, [("b c.pdf", b"%PDF-1.7 uploaded")])
+        status = self.status()
+        self.assertEqual((status["status"], status["cos"], status["bytes"]), ("completed", "dir/b c.pdf", 17))
+        self.assertNotIn("url", status)
+
+    def test_missing_cos_document_fails(self):
+        self.run_task(cos="missing.pdf")
+        self.assertIn("FileNotFoundError", self.status()["error"])
+
+    def test_cos_key_cannot_escape_uploads(self):
+        self.uploads.mkdir(parents=True)
+        secret = pathlib.Path(self.tmp.name) / "prefix" / "secret.pdf"
+        secret.write_bytes(b"%PDF")
+        for key in ("../secret.pdf", "/etc/passwd", "a/../../secret.pdf"):
+            with self.subTest(key=key):
+                self.run_task(cos=key)
+                self.assertEqual(self.status()["status"], "failed")
+
+    def test_cos_document_too_large(self):
+        self.uploads.mkdir(parents=True)
+        (self.uploads / "big.pdf").write_bytes(b"x" * 10)
+        with mock.patch.object(self.worker, "MAX_BYTES", 5):
+            self.run_task(cos="big.pdf")
+        self.assertIn("larger than", self.status()["error"])
 
     def test_invalid_task(self):
-        for argv in (["x"], ["x", "not json"], ["x", "[]"], ["x", json.dumps({"job_id": "../x", "doc": 0})],
-                     ["x", json.dumps({"job_id": JOB, "doc": True})], ["x", json.dumps({"job_id": JOB, "doc": -1})]):
+        for argv in (["x"], ["x", "not json"], ["x", "[]"], ["x", json.dumps({"batch_id": "../x", "doc": 0})],
+                     ["x", json.dumps({"batch_id": BATCH, "doc": True})], ["x", json.dumps({"batch_id": BATCH, "doc": -1})]):
             with self.subTest(argv=argv):
                 self.assertEqual(self.worker.main(argv), 2)
         self.assertFalse((pathlib.Path(self.tmp.name) / "prefix").exists())
 
-    def test_rename_fallback(self):
-        with mock.patch.object(self.worker.os, "replace", side_effect=OSError("EXDEV")):
-            self.run_task()
-        self.assertEqual(self.status()["status"], "completed")
-        self.assertFalse(any(p.name.endswith(".tmp") for p in self.out.iterdir()))
 
 
 class UrlCheckTests(unittest.TestCase):
@@ -182,9 +218,9 @@ class ConvertTests(unittest.TestCase):
         with self.assertRaises(self.worker.ServiceUnavailable):
             self.worker.convert(self.pdf)
         with mock.patch.object(self.worker, "download", fake_download):
-            rc = self.worker.main(["x", json.dumps({"job_id": JOB, "doc": 0, "source": "https://a.test/a.pdf"})])
+            rc = self.worker.main(["x", json.dumps({"batch_id": BATCH, "doc": 0, "url": "https://a.test/a.pdf"})])
         self.assertEqual(rc, 1)
-        self.assertFalse((pathlib.Path(self.tmp.name) / "prefix" / "jobs" / JOB / "0" / "status.json").exists())
+        self.assertFalse((pathlib.Path(self.tmp.name) / "prefix" / "batches" / BATCH / "0" / "status.json").exists())
 
 
 if __name__ == "__main__":
