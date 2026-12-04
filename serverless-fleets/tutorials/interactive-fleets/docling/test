@@ -1,0 +1,112 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# test — end-to-end check of the deployed function. Exits != 0 on failure.
+#
+# Creates a job with one real PDF and one broken URL, polls until it is done,
+# fetches Markdown + JSON and checks the error handling.
+#
+# Usage:
+#   ./test                         # endpoint + token discovered via ibmcloud
+#   FN_URL=https://… API_TOKEN=… ./test
+#   RESULT_TIMEOUT=1800 ./test     # wait longer for a cold fleet (default 900s)
+#   JOB_ID=<id> ./test             # only show the status of one job
+# ---------------------------------------------------------------------------
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
+require_tools curl jq
+RESULT_TIMEOUT="${RESULT_TIMEOUT:-900}"
+TEST_DOCUMENT="${TEST_DOCUMENT:-https://arxiv.org/pdf/2206.01062}"   # DocLayNet paper, 9 pages
+TEST_EXPECT="${TEST_EXPECT:-DocLayNet}"                             # must appear in the Markdown
+BROKEN_DOCUMENT="https://arxiv.org/pdf/0000.00000"                  # 404 → status failed
+FN_URL="${FN_URL:-}"
+API_TOKEN="${API_TOKEN:-}"
+JOB_ID="${JOB_ID:-}"
+
+if [[ -z "${FN_URL}" || -z "${API_TOKEN}" ]]; then
+  require_tools ibmcloud
+  [[ -n "${FN_URL}" ]]    || FN_URL=$(ibmcloud ce fn get --name "${FN_NAME}" --output json | jq -r '.endpoint // empty')
+  [[ -n "${API_TOKEN}" ]] || API_TOKEN=$(read_api_token || true)
+fi
+[[ -n "${FN_URL}" ]]    || die "Function endpoint unknown; set FN_URL"
+[[ -n "${API_TOKEN}" ]] || die "API token unknown; set API_TOKEN (see ./deploy output)"
+FN_URL="${FN_URL%/}"
+msg "Endpoint: ${FN_URL}"
+
+FAILURES=0
+pass() { ok "$*"; }
+fail() { warn "FAIL: $*"; FAILURES=$((FAILURES + 1)); }
+
+# call METHOD PATH [JSON] → sets HTTP_CODE and BODY
+call() {
+  local out args=(-sS --max-time 150 -w '\n%{http_code}' -X "$1" "${FN_URL}$2" -H "Authorization: Bearer ${API_TOKEN}")
+  [[ $# -ge 3 ]] && args+=(-H 'Content-Type: application/json' -d "$3")
+  out=$(curl "${args[@]}") || { HTTP_CODE=000; BODY="curl failed"; return 0; }
+  HTTP_CODE=$(tail -n1 <<<"${out}")
+  BODY=$(sed '$d' <<<"${out}")
+}
+
+expect() {  # expect <code> <description>
+  if [[ "${HTTP_CODE}" == "$1" ]]; then pass "$2 (HTTP ${HTTP_CODE})"; else fail "$2: expected HTTP $1, got ${HTTP_CODE}: ${BODY:0:300}"; fi
+}
+
+if [[ -n "${JOB_ID}" ]]; then
+  call GET "/jobs/${JOB_ID}"; jq . <<<"${BODY}" 2>/dev/null || echo "${BODY}"
+  [[ "${HTTP_CODE}" == "200" ]] || exit 1
+  exit 0
+fi
+
+step "Create job (1 PDF + 1 broken URL)"
+call POST /jobs "$(jq -cn --arg a "${TEST_DOCUMENT}" --arg b "${BROKEN_DOCUMENT}" '{documents: [$a, $b]}')"
+expect 202 "create job"
+JOB=$(jq -r '.job_id // empty' <<<"${BODY}" 2>/dev/null || true)
+[[ -n "${JOB}" ]] || die "no job_id in response: ${BODY}"
+msg "Job: ${JOB}"
+
+step "Wait up to ${RESULT_TIMEOUT}s (a cold fleet needs to boot a worker and pull ~2.3 GB first)"
+deadline=$(( $(date +%s) + RESULT_TIMEOUT ))
+STATUS=""
+while (( $(date +%s) < deadline )); do
+  call GET "/jobs/${JOB}"
+  [[ "${HTTP_CODE}" == "200" ]] || { fail "job status: HTTP ${HTTP_CODE}: ${BODY:0:300}"; break; }
+  STATUS=$(jq -r '.status' <<<"${BODY}")
+  msg "$(date +%H:%M:%S)  ${STATUS}: $(jq -r '"\(.completed) completed, \(.failed) failed, \(.pending) pending"' <<<"${BODY}")"
+  [[ "${STATUS}" == "running" ]] || break
+  sleep 15
+done
+jq . <<<"${BODY}" 2>/dev/null || true
+[[ "${STATUS}" == "completed_with_errors" ]] && pass "job finished: completed_with_errors" \
+  || fail "expected status completed_with_errors, got '${STATUS}'"
+[[ $(jq -r '.documents[0].status' <<<"${BODY}" 2>/dev/null) == "completed" ]] && pass "document 0 completed" || fail "document 0 not completed"
+[[ $(jq -r '.documents[1].status' <<<"${BODY}" 2>/dev/null) == "failed" ]] && pass "document 1 (broken URL) failed" || fail "document 1 not failed"
+
+step "Results"
+call GET "/jobs/${JOB}/documents/0"
+expect 200 "Markdown"
+grep -q "${TEST_EXPECT}" <<<"${BODY}" && pass "Markdown contains '${TEST_EXPECT}' ($(wc -c <<<"${BODY}" | tr -d ' ') bytes)" \
+  || fail "Markdown does not contain '${TEST_EXPECT}'"
+call GET "/jobs/${JOB}/documents/0?format=json"
+expect 200 "DoclingDocument JSON"
+[[ $(jq -r '.schema_name' <<<"${BODY}" 2>/dev/null) == "DoclingDocument" ]] && pass "schema_name=DoclingDocument" || fail "unexpected JSON: ${BODY:0:200}"
+call GET "/jobs/${JOB}/documents/1"
+expect 422 "failed document"
+call GET "/jobs/${JOB}/documents/7"
+expect 404 "document index out of range"
+
+step "Error handling"
+call POST /jobs '{"documents": []}';                     expect 400 "empty document list"
+call POST /jobs '{"documents": ["http://example.com/a.pdf"]}'; expect 400 "non-https URL"
+call POST /jobs "$(jq -cn '{documents: [range(101) | "https://example.com/\(.).pdf"]}')"; expect 413 "too many documents"
+call GET  "/jobs/j-00000000000000000000000000000000";    expect 404 "unknown job"
+call GET  /jobs/not-a-job;                               expect 400 "invalid job id"
+call GET  /jobs;                                         expect 405 "GET /jobs"
+call GET  /;                                             expect 404 "unknown path"
+SAVED_TOKEN="${API_TOKEN}"; API_TOKEN="wrong"
+call POST /jobs '{"documents": ["https://example.com/a.pdf"]}'; expect 401 "wrong API token"
+API_TOKEN="${SAVED_TOKEN}"
+
+echo
+(( FAILURES == 0 )) || die "${FAILURES} check(s) failed"
+ok "All checks passed"

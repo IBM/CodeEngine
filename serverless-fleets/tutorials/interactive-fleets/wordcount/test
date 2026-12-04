@@ -1,0 +1,103 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# test — end-to-end check of the deployed function. Exits != 0 on failure.
+#
+# Usage:
+#   ./test                        # endpoint + token discovered via ibmcloud
+#   FN_URL=https://… API_TOKEN=… ./test
+#   RESULT_TIMEOUT=600 ./test     # wait longer for a cold fleet (default 300s)
+#   TASK_ID=<id> ./test           # only fetch one result
+# ---------------------------------------------------------------------------
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
+require_tools curl jq
+RESULT_TIMEOUT="${RESULT_TIMEOUT:-300}"
+FN_URL="${FN_URL:-}"
+API_TOKEN="${API_TOKEN:-}"
+TASK_ID="${TASK_ID:-}"
+
+if [[ -z "${FN_URL}" || -z "${API_TOKEN}" ]]; then
+  require_tools ibmcloud
+  [[ -n "${FN_URL}" ]] || FN_URL=$(ibmcloud ce fn get --name "${FN_NAME}" --output json | jq -r '.endpoint // empty')
+  [[ -n "${API_TOKEN}" ]] || API_TOKEN=$(read_api_token || true)
+fi
+[[ -n "${FN_URL}" ]]    || die "Function endpoint unknown; set FN_URL"
+[[ -n "${API_TOKEN}" ]] || die "API token unknown; set API_TOKEN (see ./deploy output)"
+FN_URL="${FN_URL%/}"
+msg "Endpoint: ${FN_URL}"
+
+FAILURES=0
+pass() { ok "$*"; }
+fail() { warn "FAIL: $*"; FAILURES=$((FAILURES + 1)); }
+
+# call METHOD PATH [JSON] → sets HTTP_CODE and BODY
+call() {
+  local out args=(-sS --max-time 150 -w '\n%{http_code}' -X "$1" "${FN_URL}$2" -H "Authorization: Bearer ${API_TOKEN}")
+  [[ $# -ge 3 ]] && args+=(-H 'Content-Type: application/json' -d "$3")
+  out=$(curl "${args[@]}") || { HTTP_CODE=000; BODY="curl failed"; return 0; }
+  HTTP_CODE=$(tail -n1 <<<"${out}")
+  BODY=$(sed '$d' <<<"${out}")
+}
+
+expect() {  # expect <code> <description>
+  if [[ "${HTTP_CODE}" == "$1" ]]; then pass "$2 (HTTP ${HTTP_CODE})"; else fail "$2: expected HTTP $1, got ${HTTP_CODE}: ${BODY}"; fi
+}
+
+wait_for_result() {  # wait_for_result <task_id>
+  local deadline=$(( $(date +%s) + RESULT_TIMEOUT ))
+  while (( $(date +%s) < deadline )); do
+    call GET "/result/$1"
+    [[ "${HTTP_CODE}" == "404" ]] || break
+    printf '.'; sleep 5
+  done
+  echo
+}
+
+if [[ -n "${TASK_ID}" ]]; then
+  call GET "/result/${TASK_ID}"; jq . <<<"${BODY}" || echo "${BODY}"
+  [[ "${HTTP_CODE}" == "200" ]] || exit 1
+  exit 0
+fi
+
+step "Async submit + retrieve"
+call POST / '{"name": "Bob", "city": "Hamburg", "poll_timeout": 0}'
+expect 202 "async submit"
+TASK=$(jq -r '.task_id // empty' <<<"${BODY}" 2>/dev/null || true)
+if [[ -n "${TASK}" ]]; then
+  msg "Waiting up to ${RESULT_TIMEOUT}s for ${TASK} (a cold fleet needs to boot a worker first)"
+  wait_for_result "${TASK}"
+  expect 200 "retrieve result"
+  [[ $(jq -r '.status' <<<"${BODY}" 2>/dev/null) == "completed" ]] && pass "status=completed" || fail "unexpected result: ${BODY}"
+  # Field order is not preserved by the Code Engine runtime, so compare as a set.
+  [[ $(jq -r '[(.result.reversed_keys | sort | join(",")), .result.word_count] | join(" ")' <<<"${BODY}" 2>/dev/null) == "city,name 2" ]] \
+    && pass "worker output is correct" || fail "unexpected worker output: ${BODY}"
+else
+  fail "no task_id in response"
+fi
+
+step "Sync submit (fleet is warm now)"
+call POST / '{"name": "Alice", "message": "hello"}'
+if [[ "${HTTP_CODE}" == "200" && $(jq -r '.status' <<<"${BODY}") == "completed" ]]; then
+  pass "sync submit returned the result"
+elif [[ "${HTTP_CODE}" == "202" ]]; then
+  warn "sync submit returned 202 (result not ready within poll window) — not counted as failure"
+else
+  fail "sync submit: HTTP ${HTTP_CODE}: ${BODY}"
+fi
+
+step "Error handling"
+call GET /result/does-not-exist;  expect 404 "unknown task id"
+call GET /result/bad%2F..id;      [[ "${HTTP_CODE}" =~ ^40[04]$ ]] && pass "invalid task id rejected (HTTP ${HTTP_CODE})" || fail "invalid task id: HTTP ${HTTP_CODE}"
+call GET /;                       expect 405 "GET / does not submit"
+call GET /favicon.ico;            expect 404 "unknown path does not submit"
+call POST / '{"poll_timeout": "abc"}'; expect 400 "invalid poll_timeout"
+SAVED_TOKEN="${API_TOKEN}"; API_TOKEN="wrong"
+call POST / '{"x": 1}';           expect 401 "wrong API token"
+API_TOKEN="${SAVED_TOKEN}"
+
+echo
+(( FAILURES == 0 )) || die "${FAILURES} check(s) failed"
+ok "All checks passed"

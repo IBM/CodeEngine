@@ -1,0 +1,101 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# test-fleet — end-to-end check of the fleet alone, bypassing the function.
+#
+# Submits one task with `ibmcloud ce fleet task create` (same argv[1] contract
+# the function uses) and reads the worker's output from COS with your own IAM
+# token. Useful to tell worker/fleet problems apart from function problems.
+# Exits != 0 on failure.
+#
+# Usage:
+#   ./test-fleet
+#   FLEET_ID=<uuid> ./test-fleet         # if several fleets of ./deploy exist
+#   RESULT_TIMEOUT=1800 ./test-fleet     # wait longer for a cold fleet (default 900s)
+#   COS_BUCKET=… COS_REGION=eu-de ./test-fleet
+# ---------------------------------------------------------------------------
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
+require_tools ibmcloud curl jq openssl
+require_ce_project
+RESULT_TIMEOUT="${RESULT_TIMEOUT:-900}"
+TEST_DOCUMENT="${TEST_DOCUMENT:-https://arxiv.org/pdf/2206.01062}"
+TEST_EXPECT="${TEST_EXPECT:-DocLayNet}"
+FLEET_ID="${FLEET_ID:-}"
+
+# ── Fleet ────────────────────────────────────────────────────────────────────
+if [[ -z "${FLEET_ID}" ]]; then
+  FLEETS=$(list_own_fleets)
+  [[ -n "${FLEETS}" ]] || die "No fleet of ./deploy found. Run ./deploy first or set FLEET_ID."
+  (( $(wc -l <<<"${FLEETS}") == 1 )) || die "Several fleets found, set FLEET_ID:"$'\n'"${FLEETS}"
+  read -r FLEET_NAME FLEET_ID <<<"${FLEETS}"
+  msg "Fleet:  ${FLEET_NAME} (${FLEET_ID})"
+else
+  msg "Fleet:  ${FLEET_ID}"
+fi
+
+# ── Results bucket (public endpoint — the function uses the direct one) ────────
+resolve_results_bucket
+COS_URL="https://s3.${COS_REGION}.cloud-object-storage.appdomain.cloud/${COS_BUCKET}"
+
+FAILURES=0
+pass() { ok "$*"; }
+fail() { warn "FAIL: $*"; FAILURES=$((FAILURES + 1)); }
+
+# ── Submit ───────────────────────────────────────────────────────────────────
+JOB_ID="j-$(openssl rand -hex 16)"   # no manifest: this job is invisible to GET /jobs/{id}
+DOC_URL="${COS_URL}/${COS_PREFIX}/jobs/${JOB_ID}/0"
+msg "Output: ${DOC_URL}/"
+
+step "Submit one task directly to the fleet"
+TASKS_FILE=$(mktemp)
+trap 'rm -f "${TASKS_FILE}"' EXIT
+# One JSONL line; the worker receives the task JSON as argv[1], exactly like from the function.
+jq -cn --arg id "${JOB_ID}" --arg src "${TEST_DOCUMENT}" \
+  '{args: [({job_id: $id, doc: 0, source: $src} | tojson)]}' >"${TASKS_FILE}"
+ibmcloud ce fleet task create --fleet-id "${FLEET_ID}" --tasks-from-local-file "${TASKS_FILE}" \
+  && pass "task submitted" || die "could not submit task"
+
+# ── Wait for status.json in COS ──────────────────────────────────────────────
+step "Wait up to ${RESULT_TIMEOUT}s for status.json (a cold fleet needs to boot a worker first)"
+IAM_TOKEN=$(ibmcloud iam oauth-tokens --output json | jq -r '.iam_token // empty')
+[[ -n "${IAM_TOKEN}" ]] || die "Could not get an IAM token (ibmcloud login?)"
+
+cos_get() {  # cos_get <file> → sets HTTP_CODE and BODY
+  local out
+  out=$(curl -sS --max-time 60 -w '\n%{http_code}' -H "Authorization: ${IAM_TOKEN}" "${DOC_URL}/$1") || out=$'\n000'
+  HTTP_CODE=$(tail -n1 <<<"${out}")
+  BODY=$(sed '$d' <<<"${out}")
+}
+
+deadline=$(( $(date +%s) + RESULT_TIMEOUT ))
+while (( $(date +%s) < deadline )); do
+  cos_get status.json
+  [[ "${HTTP_CODE}" == "404" && "${BODY}" != *NoSuchBucket* ]] || break
+  printf '.'; sleep 10
+done
+echo
+
+if [[ "${HTTP_CODE}" == "200" ]]; then
+  pass "status.json found"
+  jq . <<<"${BODY}" 2>/dev/null || echo "${BODY}"
+  [[ $(jq -r '.status' <<<"${BODY}" 2>/dev/null) == "completed" ]] && pass "status=completed" || fail "unexpected status"
+  cos_get document.md
+  [[ "${HTTP_CODE}" == "200" ]] && grep -q "${TEST_EXPECT}" <<<"${BODY}" \
+    && pass "document.md contains '${TEST_EXPECT}'" || fail "document.md: HTTP ${HTTP_CODE}"
+  cos_get document.json
+  [[ "${HTTP_CODE}" == "200" && $(jq -r '.schema_name' <<<"${BODY}" 2>/dev/null) == "DoclingDocument" ]] \
+    && pass "document.json is a DoclingDocument" || fail "document.json: HTTP ${HTTP_CODE}"
+elif [[ "${HTTP_CODE}" == "404" && "${BODY}" != *NoSuchBucket* ]]; then
+  fail "no status.json after ${RESULT_TIMEOUT}s"
+  msg "Task states of the fleet (look for failed tasks, then check the worker logs):"
+  ibmcloud ce fleet task list --fleet-id "${FLEET_ID}" || true
+else
+  fail "COS GET failed (HTTP ${HTTP_CODE}): ${BODY:0:300}"
+fi
+
+echo
+(( FAILURES == 0 )) || die "${FAILURES} check(s) failed"
+ok "All checks passed"

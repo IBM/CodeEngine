@@ -1,0 +1,97 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# clean — delete everything ./deploy created.
+#
+#   function, API token secret, fleets "<NAME_PREFIX>-<hash>", buildruns
+#   "<NAME_PREFIX>-build-*", trusted profile (incl. links/policies) and,
+#   with --images, all tags of the task image and function code bundle in ICR.
+#   Results in COS are kept (see README → "Result retention").
+#
+# Usage: ./clean [-y] [--images]
+# ---------------------------------------------------------------------------
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
+ASSUME_YES=0
+DELETE_IMAGES=0
+for arg in "$@"; do
+  case "${arg}" in
+    -y|--yes)  ASSUME_YES=1 ;;
+    --images)  DELETE_IMAGES=1 ;;
+    -h|--help) echo "Usage: ./clean [-y|--yes] [--images]"; exit 0 ;;
+    *)         die "Unknown option: ${arg}" ;;
+  esac
+done
+[[ "${ASSUME_YES}" == "1" || -t 0 ]] || die "No terminal for confirmation prompts; re-run with -y."
+
+require_tools ibmcloud jq
+require_ce_project
+
+FAILURES=0
+
+# confirm_and_run "<description>" cmd args...
+# Loops below read their lists from fd 4, so stdin stays the terminal for this prompt.
+confirm_and_run() {
+  local description="$1"; shift
+  echo
+  msg "${description}"
+  if [[ "${ASSUME_YES}" != "1" ]]; then
+    local answer
+    read -r -p "Run '$(printf '%q ' "$@")'? [y/N/q] " answer
+    case "${answer}" in
+      [yY]|[yY][eE][sS]) ;;
+      [qQ]) warn "Aborted."; exit 0 ;;
+      *)    warn "Skipped."; return 0 ;;
+    esac
+  fi
+  if "$@"; then ok "Done"; else warn "Failed: $*"; FAILURES=$((FAILURES + 1)); fi
+}
+
+step "Function '${FN_NAME}' and secret '${AUTH_SECRET_NAME}'"
+confirm_and_run "Delete function '${FN_NAME}'" \
+  ibmcloud ce fn delete --name "${FN_NAME}" --force --ignore-not-found
+confirm_and_run "Delete secret '${AUTH_SECRET_NAME}'" \
+  ibmcloud ce secret delete --name "${AUTH_SECRET_NAME}" --force --ignore-not-found
+
+step "Fleets"
+FLEETS=$(list_own_fleets)
+[[ -n "${FLEETS}" ]] || msg "No fleets matching ${FLEET_NAME_REGEX}"
+while read -r -u 4 name id; do
+  [[ -n "${id:-}" ]] || continue
+  confirm_and_run "Delete fleet '${name}' (${id})" ibmcloud ce fleet delete --id "${id}" --force --ignore-not-found
+done 4<<<"${FLEETS}"
+
+step "Buildruns"
+BUILDRUNS=$(ibmcloud ce buildrun list --output json \
+  | jq -r --arg p "${BUILDRUN_PREFIX}" '.build_runs[]?.name | select(startswith($p))')
+[[ -n "${BUILDRUNS}" ]] || msg "No buildruns starting with '${BUILDRUN_PREFIX}'"
+while read -r -u 4 name; do
+  [[ -n "${name}" ]] || continue
+  confirm_and_run "Delete buildrun '${name}'" ibmcloud ce buildrun delete --name "${name}" --force --ignore-not-found
+done 4<<<"${BUILDRUNS}"
+
+step "Trusted profile '${TRUSTED_PROFILE_NAME}'"
+if ibmcloud iam trusted-profile "${TRUSTED_PROFILE_NAME}" >/dev/null 2>&1; then
+  confirm_and_run "Delete trusted profile '${TRUSTED_PROFILE_NAME}' (incl. links and policies)" \
+    ibmcloud iam trusted-profile-delete "${TRUSTED_PROFILE_NAME}" --force
+else
+  msg "Does not exist"
+fi
+
+if [[ "${DELETE_IMAGES}" == "1" ]]; then
+  step "Task images and function code bundles"
+  [[ -n "${ICR_NAMESPACE:-}" ]] || die "ICR_NAMESPACE must be set to delete images"
+  IMAGES=$(for repo in "${IMAGE_REPO}" "${FN_IMAGE_REPO}"; do
+    ibmcloud cr image-list --restrict "${ICR_NAMESPACE}/${repo}" --format '{{ .Repository }}:{{ .Tag }}'
+  done)
+  while read -r -u 4 image; do
+    [[ -n "${image}" ]] || continue
+    confirm_and_run "Delete image '${image}'" ibmcloud cr image-rm "${image}"
+  done 4<<<"${IMAGES}"
+fi
+
+echo
+if (( FAILURES > 0 )); then die "Cleanup finished with ${FAILURES} failed step(s)"; fi
+ok "Cleanup completed"
