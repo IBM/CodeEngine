@@ -1,9 +1,12 @@
 """Unit tests for function/__main__.py — run with: python3 -m unittest discover -s tests"""
 
+import base64
 import importlib.util
 import json
 import os
 import pathlib
+import re
+import subprocess
 import tempfile
 import time
 import unittest
@@ -11,330 +14,256 @@ import urllib.parse
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PREFIX = "interactive-docling/batches/"
-
-ENV = {
-    "CE_API_BASE_URL": "https://api.example.test",
-    "CE_PROJECT_ID": "proj-1",
-    "FLEET_ID": "fleet-1",
-    "TRUSTED_PROFILE_NAME": "profile",
-    "COS_BUCKET": "bucket",
-    "COS_ENDPOINT": "https://cos.example.test",
-    "COS_PREFIX": "interactive-docling",
-    "MAX_DOCUMENTS": "3",
-    "API_TOKEN": "s3cret",
-}
-BATCH = "b-" + "a" * 32
+TASK = "0b7c8f9e-1d2a-4b3c-8d4e-5f6a7b8c9d0e"
+OTHER_TASK = "ffff8f9e-1d2a-4b3c-8d4e-5f6a7b8c9d0e"
+PDF = b"%PDF-1.7 fake"
+BOUNDARY = "test-boundary"
+ENV = {"CE_API_BASE_URL": "https://api.test", "CE_PROJECT_ID": "proj", "FLEET_ID": "fleet",
+       "TRUSTED_PROFILE_NAME": "profile", "COS_BUCKET": "bucket", "COS_ENDPOINT": "https://cos.test",
+       "COS_PREFIX": "prefix", "API_TOKEN": "s3cret"}
 
 
-def load_function(**overrides):
-    env = {**ENV, **overrides}
-    with mock.patch.dict(os.environ, env, clear=False):
-        spec = importlib.util.spec_from_file_location("fn_main", ROOT / "function" / "__main__.py")
+def load_function(**env):
+    with mock.patch.dict(os.environ, {**ENV, **env}):
+        spec = importlib.util.spec_from_file_location("fn", ROOT / "function" / "__main__.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-    module._token_cache.update(token="iam-token", expires=time.time() + 3600)
+    module._token.update(value="iam-token", expires=time.time() + 3600)
     return module
 
 
-class FakeCos:
-    """Stands in for _http: an in-memory bucket plus the add_tasks endpoint."""
+class FakeCloud:
+    """Stands in for _http: a bucket below prefix/tasks/ and the add_tasks endpoint.
+    worker(task_id, objects) plays the fleet task when it is added."""
 
-    def __init__(self, objects=None, add_tasks_status=200):
-        self.objects = dict(objects or {})
-        self.calls = []
-        self.add_tasks_status = add_tasks_status
+    def __init__(self, add_tasks_status=200, worker=None):
+        self.objects, self.calls = {}, []
+        self.add_tasks_status, self.worker = add_tasks_status, worker
 
     def __call__(self, method, url, headers, body=None, timeout=10):
         self.calls.append((method, url, body))
         if "add_tasks" in url:
-            return self.add_tasks_status, b'{"error": "boom"}' if self.add_tasks_status >= 300 else b"{}"
-        parsed = urllib.parse.urlsplit(url)
-        if method == "GET" and "list-type=2" in (parsed.query or ""):
-            return self._list(urllib.parse.parse_qs(parsed.query))
-        key = urllib.parse.unquote(parsed.path.split("/", 2)[2])
+            if self.worker and self.add_tasks_status == 200:
+                self.worker(json.loads(body)["tasks_specification"]["json"][0]["idx"], self.objects)
+            return self.add_tasks_status, b"{}"
+        key = urllib.parse.unquote(urllib.parse.urlsplit(url).path).removeprefix("/bucket/prefix/tasks/")
         if method == "PUT":
             self.objects[key] = body
             return 200, b""
         if key in self.objects:
-            return 200, self.objects[key]
-        return 404, b"<Error><Code>NoSuchKey</Code></Error>"
+            return 200, b"" if method == "HEAD" else self.objects[key]
+        return 404, b"<Code>NoSuchKey</Code>"
 
-    def _list(self, query):
-        prefix = query["prefix"][0]
-        keys = sorted(k for k in self.objects if k.startswith(prefix))
-        xml = '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        xml += "".join(f"<Contents><Key>{k}</Key><ETag>x</ETag></Contents>" for k in keys)
-        return 200, (xml + "</ListBucketResult>").encode()
-
-    def add_tasks_requests(self):
-        return [json.loads(c[2]) for c in self.calls if "add_tasks" in c[1]]
+    def tasks(self):
+        return [json.loads(c[2])["tasks_specification"]["json"][0] for c in self.calls if "add_tasks" in c[1]]
 
 
-def batch_objects(batch=BATCH, sources=({"url": "https://a.test/a.pdf"}, {"url": "https://b.test/b.pdf"}), done=None):
-    """COS content of a batch; done = {n: "completed" | "failed"}."""
-    manifest = {"batch_id": batch, "documents": list(sources)}
-    objs = {f"{PREFIX}{batch}/manifest.json": json.dumps(manifest).encode()}
-    for n, state in (done or {}).items():
-        add_document(objs, batch, n, state)
-    return objs
-
-
-def add_document(objs, batch, n, state):
-    if state == "completed":
-        objs[f"{PREFIX}{batch}/{n}/document.md"] = b"# Title\n"
-        objs[f"{PREFIX}{batch}/{n}/document.json"] = b'{"schema_name": "DoclingDocument"}'
-        objs[f"{PREFIX}{batch}/{n}/status.json"] = b'{"status": "completed", "pages": 1}'
+def finish(task_id, objects, ok=True):
+    """What the fleet task writes."""
+    if ok:
+        objects[f"{task_id}/input.md"] = b"# Title\n"
+        objects[f"{task_id}/input.json"] = b'{"schema_name": "DoclingDocument"}'
+        objects[f"{task_id}/status"] = b"completed\n"
     else:
-        objs[f"{PREFIX}{batch}/{n}/status.json"] = b'{"status": "failed", "error": "HTTPError: 404"}'
+        objects[f"{task_id}/docling.log"] = b"ERROR: bad pdf\n"
+        objects[f"{task_id}/status"] = b"failed\n"
 
 
-def req(method="GET", path="/", headers=None, **params):
-    headers = {"Authorization": "Bearer s3cret"} if headers is None else headers
-    return {"__ce_method": method, "__ce_path": path, "__ce_headers": headers, **params}
+def multipart(data=PDF, field="file"):
+    return (f"--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"a.pdf\"\r\n"
+            f"Content-Type: application/pdf\r\n\r\n").encode() + data + f"\r\n--{BOUNDARY}--\r\n".encode()
 
 
-class FunctionTestCase(unittest.TestCase):
+class FunctionTests(unittest.TestCase):
     def setUp(self):
         self.fn = load_function()
-        self.use(FakeCos())
-
-    def use(self, backend):
-        self.cos = backend
-        patcher = mock.patch.object(self.fn, "_http", backend)
+        self.cloud = self.use(FakeCloud())
+        patcher = mock.patch.object(self.fn.time, "sleep")
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def call(self, *args, **kwargs):
-        return self.fn.main(req(*args, **kwargs))
+    def use(self, cloud):
+        self.cloud = cloud
+        patcher = mock.patch.object(self.fn, "_http", cloud)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return cloud
+
+    def call(self, method, path, token="s3cret", headers=None, **params):
+        headers = {"Authorization": f"Bearer {token}", **(headers or {})}
+        return self.fn.main({"__ce_method": method, "__ce_path": path, "__ce_headers": headers, **params})
+
+    def post(self, body=None, content_type=f"multipart/form-data; boundary={BOUNDARY}", encode=True, **params):
+        body = multipart() if body is None else body
+        return self.call("POST", "/tasks", headers={"Content-Type": content_type},
+                         __ce_body=base64.b64encode(body).decode() if encode else body.decode("latin-1"),
+                         **params)
 
 
-class RoutingTests(FunctionTestCase):
-    def test_unknown_paths(self):
-        for path in ("/", "/result/x", "/batches/a/b", f"/batches/{BATCH}/documents"):
-            with self.subTest(path=path):
-                self.assertEqual(self.call("GET", path)["statusCode"], 404)
-        self.assertEqual(self.call("GET", f"/batches/{BATCH}/files/0")["statusCode"], 404)
+class PostTests(FunctionTests):
+    def test_result_within_the_time_limit(self):
+        self.use(FakeCloud(worker=finish))
+        resp = self.post()
+        (task,) = self.cloud.tasks()
+        self.assertEqual((resp["statusCode"], resp["body"]), (200, "# Title\n"))
+        self.assertEqual(resp["headers"]["Content-Location"], f"/tasks/{task['idx']}")
+        self.assertEqual(task["cmds"], ["sh", "-c"])
+        self.assertEqual(task["args"][1:], ["sh", f"/tasks/{task['idx']}"])
+        self.assertEqual(self.cloud.objects[f"{task['idx']}/input.pdf"], PDF)
+        self.assertEqual([c[0] for c in self.cloud.calls[:2]], ["PUT", "POST"])  # input before task
 
-    def test_wrong_methods(self):
-        self.assertEqual(self.call("GET", "/batches")["statusCode"], 405)
-        self.assertEqual(self.call("POST", f"/batches/{BATCH}")["statusCode"], 405)
-        self.assertEqual(self.cos.calls, [])
+    def test_get_returns_the_same(self):
+        self.use(FakeCloud(worker=finish))
+        resp = self.post()
+        self.assertEqual(self.call("GET", resp["headers"]["Content-Location"]), resp)
 
-    def test_invalid_batch_id(self):
-        for bad in ("..", "b-xyz", "x" * 34, "B-" + "a" * 32):
-            with self.subTest(bad=bad):
-                self.assertEqual(self.call("GET", f"/batches/{bad}")["statusCode"], 400)
-
-    def test_missing_config(self):
-        for name in ("FLEET_ID", "API_TOKEN"):
-            with self.subTest(name=name):
-                resp = load_function(**{name: ""}).main(req("POST", "/batches", documents_url=["https://a.test/a.pdf"]))
-                self.assertEqual(resp["statusCode"], 500)
-                self.assertIn(name, resp["body"]["error"])
-
-
-class CreateBatchTests(FunctionTestCase):
-    def test_creates_manifest_and_one_fleet_batch(self):
-        urls = ["https://a.test/a.pdf", "https://b.test/b.pdf"]
-        resp = self.call("POST", "/batches", documents_url=urls)
-        self.assertEqual(resp["statusCode"], 202)
-        batch = resp["body"]["batch_id"]
-        self.assertRegex(batch, self.fn.BATCH_ID_RE)
-        self.assertEqual(resp["body"]["documents"], 2)
-        self.assertNotIn("status_url", resp["body"])
-
-        manifest = json.loads(self.cos.objects[f"{PREFIX}{batch}/manifest.json"])
-        self.assertEqual(manifest["documents"], [{"url": urls[0]}, {"url": urls[1]}])
-        (request,) = self.cos.add_tasks_requests()  # exactly one add_tasks call
-        self.assertEqual(request["batch_name"], batch)  # top level, not in tasks_specification
-        self.assertNotIn("batch_name", request["tasks_specification"])
-        tasks = request["tasks_specification"]["json"]
-        self.assertEqual([t["idx"] for t in tasks], ["0", "1"])
-        self.assertEqual(json.loads(tasks[1]["args"][0]), {"batch_id": batch, "doc": 1, "url": urls[1]})
-
-    def test_cos_documents_follow_urls(self):
-        resp = self.call("POST", "/batches", documents_url=["https://u.test/u.pdf"],
-                         documents_cos=["a.pdf", "dir/b c.pdf"])
-        self.assertEqual(resp["statusCode"], 202)
-        batch = resp["body"]["batch_id"]
-        (request,) = self.cos.add_tasks_requests()
-        tasks = request["tasks_specification"]["json"]
-        args = [json.loads(t["args"][0]) for t in tasks]
-        self.assertEqual([a.get("url") or a.get("cos") for a in args], ["https://u.test/u.pdf", "a.pdf", "dir/b c.pdf"])
-        self.assertEqual([t["idx"] for t in tasks], ["0", "1", "2"])
-        self.assertEqual(args[2], {"batch_id": batch, "doc": 2, "cos": "dir/b c.pdf"})
-        manifest = json.loads(self.cos.objects[f"{PREFIX}{batch}/manifest.json"])
-        self.assertEqual(manifest["documents"][1], {"cos": "a.pdf"})
-
-    def test_cos_only(self):
-        self.assertEqual(self.call("POST", "/batches", documents_cos=["a.pdf"])["statusCode"], 202)
-
-    def test_invalid_cos_keys(self):
-        for keys in ("a.pdf", [""], ["../x.pdf"], ["a/../../x.pdf"], ["/abs.pdf"], ["a//b.pdf"],
-                     ["a/"], ["./a.pdf"], ["a\\b.pdf"], ["a\nb.pdf"], [42], ["x" * 600]):
-            with self.subTest(keys=keys):
-                self.assertEqual(self.call("POST", "/batches", documents_cos=keys)["statusCode"], 400)
-        self.assertEqual(self.cos.calls, [])
-
-    def test_manifest_is_written_before_tasks(self):
-        self.call("POST", "/batches", documents_url=["https://a.test/a.pdf"])
-        self.assertEqual([c[0] for c in self.cos.calls], ["PUT", "POST"])
-
-    def test_invalid_urls(self):
-        for urls in ("https://a.test/a.pdf", ["http://a.test/a.pdf"], ["ftp://x"],
-                     ["https://"], [42], ["https://a.test/" + "x" * 3000]):
-            with self.subTest(urls=urls):
-                self.assertEqual(self.call("POST", "/batches", documents_url=urls)["statusCode"], 400)
-        self.assertEqual(self.cos.calls, [])
-
-    def test_no_documents(self):
-        for params in ({}, {"documents_url": []}, {"documents_url": [], "documents_cos": []}):
-            with self.subTest(params=params):
-                self.assertEqual(self.call("POST", "/batches", **params)["statusCode"], 400)
-
-    def test_non_json_body(self):
-        resp = self.call("POST", "/batches", __ce_body="not json")
-        self.assertEqual(resp["statusCode"], 400)
-        self.assertIn("JSON object", resp["body"]["error"])
-
-    def test_too_many_documents_counts_both_lists(self):
-        resp = self.call("POST", "/batches", documents_url=["https://a.test/0.pdf", "https://a.test/1.pdf"],
-                         documents_cos=["a.pdf", "b.pdf"])
-        self.assertEqual(resp["statusCode"], 413)
-
-    def test_add_tasks_error(self):
-        self.use(FakeCos(add_tasks_status=403))
-        resp = self.call("POST", "/batches", documents_url=["https://a.test/a.pdf"])
-        self.assertEqual(resp["statusCode"], 502)
-        self.assertIn("add_tasks", resp["body"]["error"])
-
-    def test_network_error(self):
-        def boom(*args, **kwargs):
-            raise self.fn.UpstreamError("PUT failed: timed out")
-        with mock.patch.object(self.fn, "_http", boom):
-            resp = self.call("POST", "/batches", documents_url=["https://a.test/a.pdf"])
-        self.assertEqual(resp["statusCode"], 502)
-
-
-class BatchStatusTests(FunctionTestCase):
-    def test_unknown_batch(self):
-        self.assertEqual(self.call("GET", f"/batches/{BATCH}")["statusCode"], 404)
-
-    def test_running(self):
-        self.use(FakeCos(batch_objects(done={0: "completed"})))
-        body = self.call("GET", f"/batches/{BATCH}")["body"]
-        self.assertEqual((body["status"], body["completed"], body["failed"], body["pending"]), ("running", 1, 0, 1))
-        self.assertEqual(body["documents"][0]["result_url"], f"/batches/{BATCH}/documents/0")
-        self.assertEqual(body["documents"][1]["status"], "pending")
-
-    def test_completed(self):
-        self.use(FakeCos(batch_objects(done={0: "completed", 1: "completed"})))
-        self.assertEqual(self.call("GET", f"/batches/{BATCH}")["body"]["status"], "completed")
-
-    def test_completed_with_errors_includes_error_and_source(self):
-        sources = ({"url": "https://a.test/a.pdf"}, {"cos": "b.pdf"})
-        self.use(FakeCos(batch_objects(sources=sources, done={0: "completed", 1: "failed"})))
-        body = self.call("GET", f"/batches/{BATCH}")["body"]
-        self.assertEqual(body["status"], "completed_with_errors")
-        self.assertEqual(body["documents"][0]["url"], "https://a.test/a.pdf")
-        self.assertEqual(body["documents"][1], {"doc": 1, "cos": "b.pdf",
-                                                "status": "failed", "error": "HTTPError: 404"})
-
-    def test_cos_permission_error(self):
-        self.use(FakeCos())
-        with mock.patch.object(self.fn, "_cos_get", side_effect=self.fn.UpstreamError("COS GET failed (HTTP 403)")):
-            self.assertEqual(self.call("GET", f"/batches/{BATCH}")["statusCode"], 502)
-
-
-class DocumentTests(FunctionTestCase):
-    def setUp(self):
-        super().setUp()
-        sources = ({"url": "https://a"}, {"url": "https://b"}, {"cos": "c.pdf"})
-        self.use(FakeCos(batch_objects(done={0: "completed", 1: "failed"}, sources=sources)))
-
-    def test_markdown(self):
-        resp = self.call("GET", f"/batches/{BATCH}/documents/0")
-        self.assertEqual(resp["statusCode"], 200)
-        self.assertEqual(resp["body"], "# Title\n")
-        self.assertTrue(resp["headers"]["Content-Type"].startswith("text/markdown"))
-
-    def test_json(self):
-        resp = self.call("GET", f"/batches/{BATCH}/documents/0", format="json")
+    def test_json_format(self):
+        self.use(FakeCloud(worker=finish))
+        resp = self.post(__ce_query="format=json")
         self.assertEqual(resp["headers"]["Content-Type"], "application/json")
         self.assertEqual(json.loads(resp["body"])["schema_name"], "DoclingDocument")
 
-    def test_invalid_format(self):
-        self.assertEqual(self.call("GET", f"/batches/{BATCH}/documents/0", format="pdf")["statusCode"], 400)
+    def test_unencoded_body(self):
+        self.use(FakeCloud(worker=finish))
+        self.assertEqual(self.post(encode=False)["statusCode"], 200)
 
-    def test_format_from_raw_query(self):
-        resp = self.call("GET", f"/batches/{BATCH}/documents/0", __ce_query="format=json")
-        self.assertEqual(resp["headers"]["Content-Type"], "application/json")
+    def test_failed_conversion(self):
+        self.use(FakeCloud(worker=lambda task_id, objects: finish(task_id, objects, ok=False)))
+        resp = self.post()
+        self.assertEqual(resp["statusCode"], 400)
+        self.assertIn("bad pdf", resp["body"]["error"])
 
-    def test_failed(self):
-        resp = self.call("GET", f"/batches/{BATCH}/documents/1")
-        self.assertEqual(resp["statusCode"], 422)
-        self.assertEqual(resp["body"]["error"], "HTTPError: 404")
+    def test_202_before_the_function_time_limit(self):
+        now = [0.0]
+        with mock.patch.object(self.fn.time, "monotonic", lambda: now[0]), \
+             mock.patch.object(self.fn.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)):
+            resp = self.post()
+        task_id = resp["body"]["task_id"]
+        self.assertEqual((resp["statusCode"], resp["body"]), (202, {"task_id": task_id}))
+        self.assertEqual(resp["headers"]["Content-Location"], f"/tasks/{task_id}")
+        limit = self.fn.MAX_EXECUTION_TIME - self.fn.WAIT_MARGIN
+        self.assertTrue(limit - 2 * self.fn.POLL_INTERVAL < now[0] <= limit)
 
-    def test_pending(self):
-        resp = self.call("GET", f"/batches/{BATCH}/documents/2")
-        self.assertEqual((resp["statusCode"], resp["body"]["status"]), (404, "pending"))
+    def test_invalid_uploads(self):
+        cases = {"no multipart": dict(content_type="application/pdf"),
+                 "no body": dict(body=b""), "no PDF": dict(body=multipart(b"<html>")),
+                 "wrong field": dict(body=multipart(field="document")), "garbage": dict(body=b"garbage"),
+                 "format": dict(format="pdf")}
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.post(**kwargs)["statusCode"], 400)
+        self.assertEqual(self.cloud.calls, [])
 
-    def test_out_of_range_and_unknown_batch(self):
-        self.assertIn("no document", self.call("GET", f"/batches/{BATCH}/documents/3")["body"]["error"])
-        other = "b-" + "b" * 32
-        self.assertIn("unknown batch", self.call("GET", f"/batches/{other}/documents/0")["body"]["error"])
-
-    def test_invalid_index(self):
-        for bad in ("-1", "x", "12345"):
-            with self.subTest(bad=bad):
-                self.assertEqual(self.call("GET", f"/batches/{BATCH}/documents/{bad}")["statusCode"], 404)
-
-    def test_missing_result_file(self):
-        del self.cos.objects[f"{PREFIX}{BATCH}/0/document.md"]
-        self.assertEqual(self.call("GET", f"/batches/{BATCH}/documents/0")["statusCode"], 502)
+    def test_add_tasks_error(self):
+        self.use(FakeCloud(add_tasks_status=403))
+        resp = self.post()
+        self.assertEqual(resp["statusCode"], 502)
+        self.assertIn("add_tasks", resp["body"]["error"])
 
 
-class AuthTests(FunctionTestCase):
+class GetTests(FunctionTests):
     def setUp(self):
         super().setUp()
-        self.use(FakeCos(batch_objects()))
+        self.cloud.objects[f"{TASK}/input.pdf"] = PDF
 
-    def test_missing_token(self):
-        self.assertEqual(self.call("GET", f"/batches/{BATCH}", headers={})["statusCode"], 401)
+    def get(self, task_id=TASK, **params):
+        return self.call("GET", f"/tasks/{task_id}", **params)
 
-    def test_wrong_token(self):
-        self.assertEqual(self.call("GET", f"/batches/{BATCH}", headers={"Authorization": "Bearer nope"})["statusCode"], 401)
+    def test_running(self):
+        resp = self.get()
+        self.assertEqual((resp["statusCode"], resp["body"]), (202, {"task_id": TASK}))
+        self.assertEqual(resp["headers"]["Content-Location"], f"/tasks/{TASK}")
 
-    def test_valid_token_case_insensitive_header(self):
-        resp = self.call("GET", f"/batches/{BATCH}", headers={"authorization": "Bearer s3cret"})
-        self.assertEqual(resp["statusCode"], 200)
+    def test_completed(self):
+        finish(TASK, self.cloud.objects)
+        self.assertEqual(self.get()["body"], "# Title\n")
+        self.assertEqual(self.get(format="json")["headers"]["Content-Type"], "application/json")
+
+    def test_failed(self):
+        finish(TASK, self.cloud.objects, ok=False)
+        resp = self.get()
+        self.assertEqual((resp["statusCode"], resp["body"]["task_id"]), (400, TASK))
+
+    def test_unknown_task(self):
+        resp = self.get(OTHER_TASK)
+        self.assertEqual(resp["statusCode"], 404)
+        self.assertNotIn("Content-Location", resp["headers"])
+
+    def test_invalid_task_id(self):
+        for bad in ("..", "abc", TASK.upper()):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.get(bad)["statusCode"], 400)
+
+    def test_missing_result_file(self):
+        finish(TASK, self.cloud.objects)
+        del self.cloud.objects[f"{TASK}/input.md"]
+        self.assertEqual(self.get()["statusCode"], 502)
 
 
-class IamTokenTests(unittest.TestCase):
-    def test_token_is_cached(self):
-        fn = load_function()
-        fn._token_cache.update(token="", expires=0)
-        with tempfile.NamedTemporaryFile("w", delete=False) as fh:
-            fh.write("cr-token")
-        self.addCleanup(os.unlink, fh.name)
+class RequestTests(FunctionTests):
+    def test_routing(self):
+        for method, path, code in (("GET", "/", 404), ("GET", "/other", 404), ("GET", f"/tasks/{TASK}/x", 404),
+                                   ("GET", "/tasks", 405), ("POST", f"/tasks/{TASK}", 405)):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.call(method, path)["statusCode"], code)
+
+    def test_token(self):
+        self.assertEqual(self.call("GET", "/tasks", token="nope")["statusCode"], 401)
+        resp = self.fn.main({"__ce_method": "GET", "__ce_path": "/tasks", "__ce_headers": {}})
+        self.assertEqual(resp["statusCode"], 401)
+
+    def test_missing_config(self):
+        resp = load_function(FLEET_ID="").main({"__ce_method": "GET", "__ce_path": "/"})
+        self.assertEqual(resp["statusCode"], 502)
+        self.assertIn("FLEET_ID", resp["body"]["error"])
+
+    def test_no_code_engine_status_codes(self):
+        """Code Engine's own codes stay recognisable; 502 is shared on purpose."""
+        source = (ROOT / "function" / "__main__.py").read_text()
+        codes = {int(c) for c in re.findall(r"_(?:error|response)\((\d{3})", source)}
+        self.assertEqual(codes, {200, 202, 400, 401, 404, 405, 502})
+
+    def test_iam_token_is_cached(self):
+        self.fn._token.update(value="", expires=0)
         calls = []
-
-        def backend(method, url, headers, body=None, timeout=10):
+        def iam(method, url, headers, body=None, timeout=10):
             calls.append(url)
             return 200, json.dumps({"access_token": "t1", "expiration": time.time() + 3600}).encode()
-
-        with mock.patch.object(fn, "CR_TOKEN_FILENAME", fh.name), mock.patch.object(fn, "_http", backend):
-            self.assertEqual(fn._iam_token(), "t1")
-            self.assertEqual(fn._iam_token(), "t1")
+        with mock.patch("builtins.open", mock.mock_open(read_data="cr-token")), \
+             mock.patch.object(self.fn, "_http", iam):
+            self.assertEqual(self.fn._auth(), {"Authorization": "Bearer t1"})
+            self.fn._auth()
         self.assertEqual(len(calls), 1)
 
-    def test_missing_cr_token(self):
+
+class TaskScriptTests(unittest.TestCase):
+    """Runs the fleet task's shell script with a fake docling CLI."""
+
+    def run_script(self, fake_docling):
         fn = load_function()
-        fn._token_cache.update(token="", expires=0)
-        with mock.patch.object(fn, "CR_TOKEN_FILENAME", "/nonexistent/token"):
-            with self.assertRaises(fn.UpstreamError):
-                fn._iam_token()
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir, task_dir = pathlib.Path(tmp, "bin"), pathlib.Path(tmp, "tasks", TASK)
+            bin_dir.mkdir()
+            task_dir.mkdir(parents=True)
+            (task_dir / "input.pdf").write_bytes(PDF)
+            (bin_dir / "docling").write_text(f"#!/bin/sh\necho \"$@\" >&2\n{fake_docling}\n")
+            (bin_dir / "docling").chmod(0o755)
+            spec = fn.task_spec(TASK)
+            args = [*spec["cmds"], *spec["args"][:-1], str(task_dir)]
+            rc = subprocess.run(args, env={"PATH": f"{bin_dir}:/usr/bin:/bin", "NUM_THREADS": "12"}).returncode
+            return rc, {p.name: p.read_text() for p in task_dir.iterdir() if p.name != "input.pdf"}
+
+    def test_completed(self):
+        rc, files = self.run_script('echo "# T" > input.md; echo "{}" > input.json')
+        self.assertEqual((rc, files["status"]), (0, "completed\n"))
+        self.assertIn("--num-threads 12", files["docling.log"])
+        self.assertIn("--to md --to json", files["docling.log"])
+
+    def test_failed(self):
+        rc, files = self.run_script("echo 'ERROR: bad pdf' >&2; exit 1")
+        self.assertEqual((rc, files["status"]), (0, "failed\n"))
+        self.assertNotIn("input.md", files)
+        self.assertIn("bad pdf", files["docling.log"])
 
 
 if __name__ == "__main__":

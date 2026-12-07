@@ -1,18 +1,22 @@
 """
 interactive-docling — Code Engine Function (Python standard library only).
 
-  POST /batches                         {"documents_url": [...], "documents_cos": [...]}
-                                        → 202 {"batch_id", "status", "documents"}
-  GET  /batches/{id}                    → 200 batch status
-  GET  /batches/{id}/documents/{n}      → 200 Markdown (?format=json: DoclingDocument),
-                                          404 pending, 422 failed
+  POST /tasks[?format=md|json]            multipart/form-data, PDF in the field "file"
+  GET  /tasks/{task_id}[?format=md|json]
 
-A batch of N documents becomes N fleet tasks in the fleet batch <batch_id>, with
-task index n = document number. The function keeps no state; everything lives in
-COS under <COS_PREFIX>/batches/<batch_id>/ (see README.md, "Bucket layout").
+Both answer the same: 200 with the Markdown (default) or DoclingDocument JSON, or 202
+{"task_id"} while the conversion runs. Responses about a task carry the header
+Content-Location: /tasks/{task_id}.
+
+POST writes the PDF to COS, adds one fleet task and waits for the result as long as the
+function's time limit allows. GET looks once. Everything lives in COS under
+<COS_PREFIX>/tasks/<task_id>/, which the tasks see as /tasks/<task_id>/.
 """
 
-import datetime
+import base64
+import binascii
+import email.parser
+import email.policy
 import hmac
 import json
 import os
@@ -22,7 +26,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-import xml.etree.ElementTree as ET
 
 # Set by ./deploy; CE_* are injected by Code Engine.
 CE_API_BASE_URL      = os.environ.get("CE_API_BASE_URL", "").rstrip("/")
@@ -33,329 +36,217 @@ COS_BUCKET           = os.environ.get("COS_BUCKET", "")
 COS_ENDPOINT         = os.environ.get("COS_ENDPOINT", "").rstrip("/")
 COS_PREFIX           = os.environ.get("COS_PREFIX", "interactive-docling").strip("/")
 API_TOKEN            = os.environ.get("API_TOKEN", "")
-MAX_DOCUMENTS        = int(os.environ.get("MAX_DOCUMENTS", "100"))
-CR_TOKEN_FILENAME    = os.environ.get(
-    "CR_TOKEN_FILENAME", "/var/run/secrets/codeengine.cloud.ibm.com/compute-resource-token/token")
+MAX_EXECUTION_TIME   = float(os.environ.get("MAX_EXECUTION_TIME", "120"))
+CR_TOKEN_FILENAME    = "/var/run/secrets/codeengine.cloud.ibm.com/compute-resource-token/token"
+REQUIRED_CONFIG      = ("CE_API_BASE_URL", "CE_PROJECT_ID", "FLEET_ID", "TRUSTED_PROFILE_NAME",
+                        "COS_BUCKET", "COS_ENDPOINT", "API_TOKEN")
 
-IAM_TOKEN_URL         = "https://iam.cloud.ibm.com/identity/token"
-ADD_TASKS_API_VERSION = "2025-07-10"
-MAX_URL_LENGTH        = 2048
-MAX_KEY_LENGTH        = 512
-BATCH_ID_RE           = re.compile(r"^b-[0-9a-f]{32}$")
-DOC_RE                = re.compile(r"^[0-9]{1,4}$")
-FORMATS               = {"md": ("document.md", "text/markdown; charset=utf-8"),
-                         "json": ("document.json", "application/json")}
+WAIT_MARGIN   = 15  # seconds of the time limit kept for returning the result
+POLL_INTERVAL = 2
+TASK_ID_RE    = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+FORMATS       = {"md": ("input.md", "text/markdown; charset=utf-8"),
+                 "json": ("input.json", "application/json")}
+
+# The fleet task: the docling CLI of the fleet image converts /tasks/<task_id>/input.pdf
+# next to it and writes "completed" or "failed" to status, last.
+TASK_SCRIPT = ('cd "$1" || exit 1; '
+               'docling --to md --to json --image-export-mode placeholder --num-threads "${NUM_THREADS:-4}" '
+               '--output . input.pdf > docling.log 2>&1; '
+               'if [ -s input.md ]; then echo completed; else echo failed; fi > status')
+
+# Status codes: 200, 202, 400, 401, 404, 405 and 502. Code Engine itself answers 409,
+# 413, 414, 416, 422, 424, 429, 431, 500, 502, 503, 507 and 299; only 502 is shared,
+# with the same meaning.
 
 
 class UpstreamError(Exception):
-    """IAM, the Code Engine API or COS failed (→ HTTP 502)."""
+    """IAM, the Code Engine API or COS failed (→ 502)."""
 
 
-# ---------------------------------------------------------------------------
-# HTTP and IAM
-# ---------------------------------------------------------------------------
+class InputError(Exception):
+    """The request is unusable (→ 400)."""
 
-def _http(method: str, url: str, headers: dict, body: bytes | None = None,
-          timeout: float = 10) -> tuple[int, bytes]:
-    """Return (status, body); raise UpstreamError on network errors."""
+
+# ── IBM Cloud ────────────────────────────────────────────────────────────────
+
+def _http(method: str, url: str, headers: dict, body: bytes | None = None, timeout: float = 10):
+    """(status, body); UpstreamError on network errors."""
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, OSError) as exc:
         raise UpstreamError(f"{method} {url} failed: {exc}") from exc
 
 
-def _snippet(data: bytes) -> str:
-    return data.decode("utf-8", errors="replace")[:300]
+def _check(status: int, body: bytes, what: str) -> None:
+    if not 200 <= status < 300:
+        raise UpstreamError(f"{what} failed (HTTP {status}): {body[:300].decode('utf-8', 'replace')}")
 
 
-_token_cache = {"token": "", "expires": 0.0}
-
-
-def _iam_token() -> str:
-    """IAM token of the trusted profile, exchanged for the compute resource token and cached."""
-    if _token_cache["token"] and time.time() < _token_cache["expires"] - 300:
-        return _token_cache["token"]
-    try:
-        with open(CR_TOKEN_FILENAME, encoding="utf-8") as fh:
-            cr_token = fh.read().strip()
-    except OSError as exc:
-        raise UpstreamError(f"compute resource token not readable at {CR_TOKEN_FILENAME}: {exc}") from exc
-
-    body = urllib.parse.urlencode({"grant_type": "urn:ibm:params:oauth:grant-type:cr-token",
-                                   "cr_token": cr_token, "profile_name": TRUSTED_PROFILE_NAME}).encode()
-    status, data = _http("POST", IAM_TOKEN_URL, {"Content-Type": "application/x-www-form-urlencoded",
-                                                 "Accept": "application/json"}, body, timeout=15)
-    if status != 200:
-        raise UpstreamError(f"IAM token exchange failed (HTTP {status}): {_snippet(data)}")
-    payload = json.loads(data)
-    _token_cache.update(token=payload["access_token"],
-                        expires=float(payload.get("expiration", time.time() + 1200)))
-    return _token_cache["token"]
+_token = {"value": "", "expires": 0.0}
 
 
 def _auth() -> dict:
-    return {"Authorization": f"Bearer {_iam_token()}"}
-
-
-# ---------------------------------------------------------------------------
-# Fleet
-# ---------------------------------------------------------------------------
-
-def _submit_tasks(batch_id: str, documents: list[dict]) -> None:
-    """Add one task per document to the fleet batch <batch_id> (index = document number).
-
-    The worker receives {"batch_id", "doc", "url" | "cos"} as argv[1].
-    """
-    url = (f"{CE_API_BASE_URL}/v2/projects/{CE_PROJECT_ID}/fleets/{FLEET_ID}"
-           f"/add_tasks?version={ADD_TASKS_API_VERSION}")
-    tasks = [{"idx": str(n), "args": [json.dumps({"batch_id": batch_id, "doc": n, **document})]}
-             for n, document in enumerate(documents)]
-    # batch_name sits on the top level. The API ignores unknown fields, so inside
-    # tasks_specification it would silently land in batch "default".
-    request = {"batch_name": batch_id, "tasks_specification": {"json": tasks}}
-    status, body = _http("POST", url, {**_auth(), "Content-Type": "application/json",
-                                       "Accept": "application/json"},
-                         json.dumps(request).encode(), timeout=30)
-    if not 200 <= status < 300:
-        raise UpstreamError(f"CE add_tasks failed (HTTP {status}): {_snippet(body)}")
-
-
-# ---------------------------------------------------------------------------
-# COS (S3 API with the IAM token)
-# ---------------------------------------------------------------------------
-
-def _batch_prefix(batch_id: str) -> str:
-    return f"{COS_PREFIX}/batches/{batch_id}/"
+    """Authorization header with the trusted profile's IAM token (cached)."""
+    if time.time() > _token["expires"] - 300:
+        try:
+            with open(CR_TOKEN_FILENAME, encoding="utf-8") as fh:
+                cr_token = fh.read().strip()
+        except OSError as exc:
+            raise UpstreamError(f"compute resource token not readable: {exc}") from exc
+        form = urllib.parse.urlencode({"grant_type": "urn:ibm:params:oauth:grant-type:cr-token",
+                                       "cr_token": cr_token, "profile_name": TRUSTED_PROFILE_NAME})
+        status, body = _http("POST", "https://iam.cloud.ibm.com/identity/token",
+                             {"Content-Type": "application/x-www-form-urlencoded"}, form.encode(), 15)
+        _check(status, body, "IAM token exchange")
+        payload = json.loads(body)
+        _token.update(value=payload["access_token"], expires=float(payload["expiration"]))
+    return {"Authorization": f"Bearer {_token['value']}"}
 
 
 def _cos_url(key: str) -> str:
-    return f"{COS_ENDPOINT}/{COS_BUCKET}/{urllib.parse.quote(key)}"
+    return f"{COS_ENDPOINT}/{COS_BUCKET}/{urllib.parse.quote(f'{COS_PREFIX}/tasks/{key}')}"
 
 
-def _cos_get(key: str) -> bytes | None:
-    """The object, or None if it does not exist."""
-    status, body = _http("GET", _cos_url(key), _auth())
-    if status == 200:
-        return body
+def _cos_get(key: str, method: str = "GET") -> bytes | None:
+    """The object below <COS_PREFIX>/tasks/, None if it does not exist."""
+    status, body = _http(method, _cos_url(key), _auth())
     if status == 404 and b"NoSuchBucket" not in body:
         return None
-    raise UpstreamError(f"COS GET {key} failed (HTTP {status}): {_snippet(body)}")
+    _check(status, body, f"COS {method} {key}")
+    return body
 
 
-def _cos_put(key: str, data: bytes, content_type: str) -> None:
-    status, body = _http("PUT", _cos_url(key), {**_auth(), "Content-Type": content_type}, data)
-    if not 200 <= status < 300:
-        raise UpstreamError(f"COS PUT {key} failed (HTTP {status}): {_snippet(body)}")
+def _cos_put(key: str, data: bytes) -> None:
+    status, body = _http("PUT", _cos_url(key), {**_auth(), "Content-Type": "application/pdf"}, data, 30)
+    _check(status, body, f"COS PUT {key}")
 
 
-def _cos_list(prefix: str) -> list[str]:
-    """Object keys below prefix. One page (1000 keys) covers a batch of MAX_DOCUMENTS ≤ 330."""
-    query = urllib.parse.urlencode({"list-type": "2", "prefix": prefix})
-    status, body = _http("GET", f"{COS_ENDPOINT}/{COS_BUCKET}?{query}", _auth())
-    if status != 200:
-        raise UpstreamError(f"COS list {prefix} failed (HTTP {status}): {_snippet(body)}")
-    return [el.text or "" for el in ET.fromstring(body).iter() if el.tag.endswith("Key")]
+def task_spec(task_id: str) -> dict:
+    return {"idx": task_id, "cmds": ["sh", "-c"], "args": [TASK_SCRIPT, "sh", f"/tasks/{task_id}"]}
 
 
-# ---------------------------------------------------------------------------
-# Batch state
-# ---------------------------------------------------------------------------
-
-def _read_manifest(batch_id: str) -> dict | None:
-    raw = _cos_get(_batch_prefix(batch_id) + "manifest.json")
-    return json.loads(raw) if raw is not None else None
-
-
-def _batch_view(batch_id: str, manifest: dict) -> dict:
-    """Batch status from one listing: status.json = finished, document.md = converted."""
-    prefix = _batch_prefix(batch_id)
-    files = {key[len(prefix):] for key in _cos_list(prefix)}
-
-    documents = []
-    for n, source in enumerate(manifest["documents"]):
-        entry = {"doc": n, **source}
-        if f"{n}/status.json" not in files:
-            entry["status"] = "pending"
-        elif f"{n}/document.md" in files:
-            entry.update(status="completed", result_url=f"/batches/{batch_id}/documents/{n}")
-        else:
-            raw = _cos_get(f"{prefix}{n}/status.json")
-            entry.update(status="failed", error=json.loads(raw).get("error") if raw else None)
-        documents.append(entry)
-
-    counts = {s: sum(d["status"] == s for d in documents) for s in ("completed", "failed", "pending")}
-    if counts["pending"]:
-        status = "running"
-    else:
-        status = "completed_with_errors" if counts["failed"] else "completed"
-    return {"batch_id": batch_id, "status": status, "created_at": manifest.get("created_at"),
-            "total": len(documents), **counts, "documents": documents}
+def _add_task(task_id: str) -> None:
+    url = f"{CE_API_BASE_URL}/v2/projects/{CE_PROJECT_ID}/fleets/{FLEET_ID}/add_tasks?version=2025-07-10"
+    spec = {"tasks_specification": {"json": [task_spec(task_id)]}}
+    status, body = _http("POST", url, {**_auth(), "Content-Type": "application/json"},
+                         json.dumps(spec).encode(), 20)
+    _check(status, body, "CE add_tasks")
 
 
-# ---------------------------------------------------------------------------
-# Request handling
-# ---------------------------------------------------------------------------
+# ── Request ──────────────────────────────────────────────────────────────────
 
-def _response(status: int, body, content_type: str = "application/json") -> dict:
-    return {"statusCode": status, "headers": {"Content-Type": content_type}, "body": body}
-
-
-def _error(status: int, message: str) -> dict:
-    return _response(status, {"status": "error", "error": message})
+def _header(params: dict, name: str) -> str:
+    value = next((v for k, v in (params.get("__ce_headers") or {}).items() if k.lower() == name), "")
+    return str(value[0] if isinstance(value, list) and value else value or "")
 
 
-def _missing_config() -> list[str]:
-    required = {"CE_API_BASE_URL": CE_API_BASE_URL, "CE_PROJECT_ID": CE_PROJECT_ID,
-                "FLEET_ID": FLEET_ID, "TRUSTED_PROFILE_NAME": TRUSTED_PROFILE_NAME,
-                "COS_BUCKET": COS_BUCKET, "COS_ENDPOINT": COS_ENDPOINT, "COS_PREFIX": COS_PREFIX,
-                "API_TOKEN": API_TOKEN}
-    return [name for name, value in required.items() if not value]
+def _format(params: dict) -> str:
+    value = params.get("format") or urllib.parse.parse_qs(str(params.get("__ce_query", ""))).get("format")
+    value = (value[0] if isinstance(value, list) else value) or "md"
+    if value not in FORMATS:
+        raise InputError("format must be 'md' or 'json'")
+    return value
 
 
-def _authorized(params: dict) -> bool:
-    headers = params.get("__ce_headers") or {}
-    auth = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
-    if isinstance(auth, list):
-        auth = auth[0] if auth else ""
-    return hmac.compare_digest(str(auth).encode(), f"Bearer {API_TOKEN}".encode())
+def _uploaded_pdf(params: dict) -> bytes:
+    """The PDF in the multipart field "file". Code Engine passes the body in __ce_body,
+    base64 encoded for binary content."""
+    content_type = _header(params, "content-type")
+    if not content_type.lower().startswith("multipart/form-data"):
+        raise InputError("send the PDF as multipart/form-data field 'file': curl -F file=@document.pdf")
+    body = params.get("__ce_body") or ""
+    try:
+        body = base64.b64decode(body, validate=True)
+    except (binascii.Error, ValueError):
+        body = body.encode("utf-8", "surrogateescape")
+    message = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+        f"Content-Type: {content_type}\r\n\r\n".encode() + body)
+    for part in message.iter_parts() if message.is_multipart() else ():
+        if part.get_param("name", header="content-disposition") == "file":
+            pdf = part.get_payload(decode=True) or b""
+            if not pdf.startswith(b"%PDF-"):
+                raise InputError("field 'file' is no PDF")
+            return pdf
+    raise InputError("multipart/form-data field 'file' is missing")
 
 
-def _query(params: dict, name: str, default: str) -> str:
-    """Query parameter; Code Engine passes it as a param and/or in the raw __ce_query."""
-    value = params.get(name)
-    if value is None:
-        value = urllib.parse.parse_qs(str(params.get("__ce_query", ""))).get(name, [default])
-    if isinstance(value, list):
-        value = value[0] if value else default
-    return str(value)
+# ── Response ─────────────────────────────────────────────────────────────────
+
+def _response(status: int, body, task_id: str = "", content_type: str = "application/json") -> dict:
+    headers = {"Content-Type": content_type}
+    if task_id:
+        headers["Content-Location"] = f"/tasks/{task_id}"
+    return {"statusCode": status, "headers": headers, "body": body}
 
 
-def _check_urls(urls) -> str | None:
-    """Error message for an invalid documents_url, else None."""
-    if not isinstance(urls, list):
-        return "'documents_url' must be a list of https URLs"
-    for i, url in enumerate(urls):
-        if not isinstance(url, str) or len(url) > MAX_URL_LENGTH:
-            return f"documents_url[{i}] must be a string of at most {MAX_URL_LENGTH} characters"
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            return f"documents_url[{i}] must be an https URL"
-    return None
+def _error(status: int, message: str, task_id: str = "") -> dict:
+    return _response(status, {"error": message, **({"task_id": task_id} if task_id else {})}, task_id)
 
 
-def _check_keys(keys) -> str | None:
-    """Error message for an invalid documents_cos, else None.
-
-    The worker opens the keys as paths below <mount>/<COS_PREFIX>/uploads/, so they
-    must not leave that folder.
-    """
-    if not isinstance(keys, list):
-        return "'documents_cos' must be a list of keys below <COS_PREFIX>/uploads/"
-    for i, key in enumerate(keys):
-        if not isinstance(key, str) or not key or len(key) > MAX_KEY_LENGTH:
-            return f"documents_cos[{i}] must be a non-empty string of at most {MAX_KEY_LENGTH} characters"
-        if (any(seg in ("", ".", "..") for seg in key.split("/"))
-                or "\\" in key or any(ord(c) < 32 or ord(c) == 127 for c in key)):
-            return f"documents_cos[{i}] must be a relative key like 'folder/file.pdf'"
-    return None
-
-
-def _create_batch(params: dict) -> dict:
-    urls, keys = params.get("documents_url"), params.get("documents_cos")
-    if urls is None and keys is None:
-        if params.get("__ce_body"):  # Code Engine passes bodies that are no JSON object raw
-            return _error(400, "request body must be a JSON object (Content-Type: application/json)")
-        return _error(400, "'documents_url' and/or 'documents_cos' is required")
-    urls = [] if urls is None else urls
-    keys = [] if keys is None else keys
-    problem = _check_urls(urls) or _check_keys(keys)
-    if problem:
-        return _error(400, problem)
-    total = len(urls) + len(keys)
-    if total == 0:
-        return _error(400, "at least one document is required")
-    if total > MAX_DOCUMENTS:
-        return _error(413, f"at most {MAX_DOCUMENTS} documents per batch")
-
-    batch_id = f"b-{uuid.uuid4().hex}"
-    documents = [{"url": u} for u in urls] + [{"cos": k} for k in keys]
-    manifest = {"batch_id": batch_id, "documents": documents,
-                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
-    # Manifest before the tasks, so that GET /batches/{id} knows the batch once they run.
-    _cos_put(_batch_prefix(batch_id) + "manifest.json", json.dumps(manifest, indent=2).encode(),
-             "application/json")
-    _submit_tasks(batch_id, documents)
-    print(f"[fn] batch {batch_id}: {len(urls)} URL(s), {len(keys)} COS document(s)", flush=True)
-    return _response(202, {"batch_id": batch_id, "status": "running", "documents": total})
-
-
-def _get_batch(batch_id: str) -> dict:
-    manifest = _read_manifest(batch_id)
-    if manifest is None:
-        return _error(404, f"unknown batch {batch_id}")
-    return _response(200, _batch_view(batch_id, manifest))
-
-
-def _get_document(params: dict, batch_id: str, doc: int) -> dict:
-    fmt = _query(params, "format", "md")
-    if fmt not in FORMATS:
-        return _error(400, "format must be 'md' or 'json'")
-    prefix = f"{_batch_prefix(batch_id)}{doc}/"
-
-    raw_status = _cos_get(prefix + "status.json")
-    if raw_status is None:
-        manifest = _read_manifest(batch_id)
-        if manifest is None:
-            return _error(404, f"unknown batch {batch_id}")
-        if doc >= len(manifest["documents"]):
-            return _error(404, f"batch {batch_id} has no document {doc}")
-        return _response(404, {"batch_id": batch_id, "doc": doc, "status": "pending"})
-
-    status = json.loads(raw_status)
-    if status.get("status") != "completed":
-        return _response(422, {"batch_id": batch_id, "doc": doc, "status": "failed",
-                               "error": status.get("error")})
+def _result(task_id: str, fmt: str) -> dict | None:
+    """200 with the document, 400 if the conversion failed, None while it runs."""
+    status = _cos_get(f"{task_id}/status")
+    if status is None:
+        return None
+    if status.strip() != b"completed":
+        log = (_cos_get(f"{task_id}/docling.log") or b"")[-500:].decode("utf-8", "replace")
+        return _error(400, f"conversion failed: {log.strip()}", task_id)
     filename, content_type = FORMATS[fmt]
-    body = _cos_get(prefix + filename)
-    if body is None:
-        raise UpstreamError(f"{prefix}{filename} missing although status.json says completed")
-    return _response(200, body.decode("utf-8"), content_type)
+    document = _cos_get(f"{task_id}/{filename}")
+    if document is None:
+        raise UpstreamError(f"{task_id}/{filename} missing although the task completed")
+    return _response(200, document.decode("utf-8"), task_id, content_type)
 
 
-def _route(params: dict, method: str, parts: list[str]) -> dict:
-    if not parts or parts[0] != "batches" or len(parts) not in (1, 2, 4):
-        return _error(404, "not found; use POST /batches, GET /batches/{id} or GET /batches/{id}/documents/{n}")
-    if len(parts) == 1:
-        return _create_batch(params) if method == "POST" else _error(405, "use POST /batches")
+def _post(params: dict, fmt: str, deadline: float) -> dict:
+    pdf = _uploaded_pdf(params)
+    task_id = str(uuid.uuid4())
+    _cos_put(f"{task_id}/input.pdf", pdf)
+    _add_task(task_id)
+    print(f"[fn] task {task_id}: {len(pdf)} bytes", flush=True)
+    while (result := _result(task_id, fmt)) is None:
+        if time.monotonic() + POLL_INTERVAL >= deadline:
+            return _response(202, {"task_id": task_id}, task_id)
+        time.sleep(POLL_INTERVAL)
+    return result
 
-    batch_id = parts[1]
-    if not BATCH_ID_RE.match(batch_id):
-        return _error(400, "invalid batch id")
-    if method != "GET":
-        return _error(405, "use GET")
-    if len(parts) == 2:
-        return _get_batch(batch_id)
-    if parts[2] != "documents" or not DOC_RE.match(parts[3]):
-        return _error(404, "not found; use GET /batches/{id}/documents/{n}")
-    return _get_document(params, batch_id, int(parts[3]))
+
+def _get(task_id: str, fmt: str) -> dict:
+    if not TASK_ID_RE.match(task_id):
+        raise InputError("invalid task id")
+    if (result := _result(task_id, fmt)) is not None:
+        return result
+    if _cos_get(f"{task_id}/input.pdf", "HEAD") is None:
+        return _error(404, f"unknown task {task_id}")
+    return _response(202, {"task_id": task_id}, task_id)
 
 
 def main(params: dict) -> dict:
     started = time.monotonic()
     method = str(params.get("__ce_method", "")).upper()
     path = str(params.get("__ce_path", "")).strip("/")
+    parts = path.split("/")
 
-    missing = _missing_config()
+    missing = [name for name in REQUIRED_CONFIG if not globals()[name]]
     if missing:
-        return _error(500, f"missing configuration: {', '.join(missing)}")
-    if not _authorized(params):
+        return _error(502, f"function misconfigured, missing: {', '.join(missing)}")
+    if not hmac.compare_digest(_header(params, "authorization").encode(), f"Bearer {API_TOKEN}".encode()):
         return _error(401, "missing or invalid 'Authorization: Bearer <token>' header")
+    if parts[0] != "tasks" or len(parts) > 2:
+        return _error(404, "not found; use POST /tasks or GET /tasks/{task_id}")
+    if (method, len(parts)) not in (("POST", 1), ("GET", 2)):
+        return _error(405, "use POST /tasks or GET /tasks/{task_id}")
     try:
-        return _route(params, method, path.split("/") if path else [])
+        fmt = _format(params)
+        if method == "POST":
+            return _post(params, fmt, started + MAX_EXECUTION_TIME - WAIT_MARGIN)
+        return _get(parts[1], fmt)
+    except InputError as exc:
+        return _error(400, str(exc))
     except UpstreamError as exc:
         print(f"[fn] {method} /{path}: {exc}", flush=True)
         return _error(502, str(exc))

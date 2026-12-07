@@ -2,88 +2,77 @@
 # ---------------------------------------------------------------------------
 # test-fleet — end-to-end check of the fleet alone, without the function.
 #
-# Submits one task like the function does (same argv[1], batch name and index)
-# and reads the result from COS with your IAM token. Tells fleet and worker
-# problems apart from function problems. Exits != 0 on failure.
+# Does what the function does with your IAM token: puts a PDF to
+# <COS_PREFIX>/tasks/<task_id>/input.pdf, adds the same task (task_spec() of the
+# function) and reads the result.
+# If ./test fails and this passes, look at the function. Exits != 0 on failure.
 #
 # Usage:
 #   ./test-fleet
-#   FLEET_ID=<id> ./test-fleet           # if ./deploy left several fleets
-#   RESULT_TIMEOUT=1800 ./test-fleet     # wait longer for a cold fleet (default 900 s)
+#   RESULT_TIMEOUT=1800 ./test-fleet   # wait longer for a cold fleet (default 900 s)
 # ---------------------------------------------------------------------------
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-require_tools ibmcloud curl jq openssl
+require_tools ibmcloud curl jq python3
 require_ce_project
 RESULT_TIMEOUT="${RESULT_TIMEOUT:-900}"
-TEST_URL="${TEST_URL:-https://arxiv.org/pdf/2206.01062}"
-TEST_EXPECT="${TEST_EXPECT:-DocLayNet}"
-FLEET_ID="${FLEET_ID:-}"
-
-if [[ -z "${FLEET_ID}" ]]; then
-  FLEETS=$(list_own_fleets)
-  [[ -n "${FLEETS}" ]] || die "No fleet of ./deploy found. Run ./deploy or set FLEET_ID."
-  (( $(wc -l <<<"${FLEETS}") == 1 )) || die "Several fleets found, set FLEET_ID:"$'\n'"${FLEETS}"
-  read -r _ FLEET_ID <<<"${FLEETS}"
-fi
-msg "Fleet: ${FLEET_ID}"
-
-resolve_results_bucket
-BATCH_ID="b-$(openssl rand -hex 16)"   # without manifest, so unknown to GET /batches/{id}
-DOC_URL="https://s3.${COS_REGION}.cloud-object-storage.appdomain.cloud/${COS_BUCKET}/${COS_PREFIX}/batches/${BATCH_ID}/0"
-msg "Output: ${DOC_URL}/"
-
-FAILURES=0
-fail() { warn "FAIL: $*"; FAILURES=$((FAILURES + 1)); }
-check() {  # check <description> <command...>
-  local description="$1"; shift
-  if "$@"; then ok "${description}"; else fail "${description}"; fi
-}
-
-step "Submit one task"
-TASKS_FILE=$(mktemp)
-trap 'rm -f "${TASKS_FILE}"' EXIT
-jq -cn --arg id "${BATCH_ID}" --arg url "${TEST_URL}" \
-  '{idx: "0", args: [({batch_id: $id, doc: 0, url: $url} | tojson)]}' >"${TASKS_FILE}"
-ibmcloud ce fleet task create --fleet-id "${FLEET_ID}" --batch-name "${BATCH_ID}" --tasks-from-local-file "${TASKS_FILE}" \
-  || die "could not submit the task"
-
-step "Wait up to ${RESULT_TIMEOUT}s for status.json (a cold fleet first boots a worker)"
+TEST_FILE="${SCRIPT_DIR}/../../../data/input/docling/pdfs/2206.01062.pdf"
+FLEET_ID=$(fleet_id)
+[[ -n "${FLEET_ID}" ]] || die "Fleet ${FLEET_NAME} not found; run ./deploy"
+resolve_bucket
+TASK_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+TASK_URL="https://s3.${COS_REGION}.cloud-object-storage.appdomain.cloud/${COS_BUCKET}/${COS_PREFIX}/tasks/${TASK_ID}"
 IAM_TOKEN=$(ibmcloud iam oauth-tokens --output json | jq -r '.iam_token // empty')
 [[ -n "${IAM_TOKEN}" ]] || die "No IAM token (ibmcloud login?)"
+msg "Fleet ${FLEET_ID}, task folder ${TASK_URL}/"
 
-cos_get() {  # cos_get <file> → HTTP_CODE, BODY
+FAILURES=0
+check() {  # check <description> <command...>
+  local description="$1"; shift
+  if "$@"; then ok "${description}"; else warn "FAIL: ${description}"; FAILURES=$((FAILURES + 1)); fi
+}
+cos_get() {  # cos_get <file> → CODE, BODY
   local out
-  out=$(curl -sS --max-time 60 -w '\n%{http_code}' -H "Authorization: ${IAM_TOKEN}" "${DOC_URL}/$1") || out=$'\n000'
-  HTTP_CODE=$(tail -n1 <<<"${out}")
+  out=$(curl -sS --max-time 60 -w '\n%{http_code}' -H "Authorization: ${IAM_TOKEN}" "${TASK_URL}/$1") || out=$'\n000'
+  CODE=$(tail -n1 <<<"${out}")
   BODY=$(sed '$d' <<<"${out}")
 }
-not_found() { [[ "${HTTP_CODE}" == "404" && "${BODY}" != *NoSuchBucket* ]]; }
 
+step "Put input.pdf and add the task"
+curl -sSf --max-time 60 -X PUT -H "Authorization: ${IAM_TOKEN}" -H 'Content-Type: application/pdf' \
+  --data-binary "@${TEST_FILE}" "${TASK_URL}/input.pdf" >/dev/null || die "COS PUT failed"
+TASKS_FILE=$(mktemp)
+trap 'rm -f "${TASKS_FILE}"' EXIT
+python3 -c 'import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])["task_spec"](sys.argv[2])))' \
+  "${SCRIPT_DIR}/function/__main__.py" "${TASK_ID}" >"${TASKS_FILE}"
+ibmcloud ce fleet task create --fleet-id "${FLEET_ID}" --tasks-from-local-file "${TASKS_FILE}"
+
+step "Wait up to ${RESULT_TIMEOUT}s for status (a cold fleet first boots a worker)"
 deadline=$(( $(date +%s) + RESULT_TIMEOUT ))
-while (( $(date +%s) < deadline )); do
-  cos_get status.json
-  not_found || [[ "${HTTP_CODE}" == "000" ]] || break
+cos_get status
+while [[ "${CODE}" == 404 || "${CODE}" == 000 ]] && (( $(date +%s) < deadline )); do
   printf '.'; sleep 10
+  cos_get status
 done
 echo
 
-if [[ "${HTTP_CODE}" == "200" ]]; then
-  jq . <<<"${BODY}" 2>/dev/null || echo "${BODY}"
-  check "status completed" [ "$(jq -r .status <<<"${BODY}" 2>/dev/null)" == "completed" ]
-  cos_get document.md
-  check "document.md contains '${TEST_EXPECT}'" grep -q "${TEST_EXPECT}" <<<"${BODY}"
-  cos_get document.json
-  check "document.json is a DoclingDocument" [ "$(jq -r .schema_name <<<"${BODY}" 2>/dev/null)" == "DoclingDocument" ]
-elif not_found; then
-  fail "no status.json after ${RESULT_TIMEOUT}s; task states (then check the worker logs):"
+if [[ "${CODE}" != 200 ]]; then
   ibmcloud ce fleet task list --fleet-id "${FLEET_ID}" || true
-else
-  fail "COS GET failed (HTTP ${HTTP_CODE}): ${BODY:0:300}"
+  die "no status (HTTP ${CODE}); check the task states above and the fleet logs"
 fi
+if [[ "${BODY}" != completed ]]; then
+  cos_get docling.log
+  tail -n 20 <<<"${BODY}"
+  die "the conversion failed (docling.log above)"
+fi
+ok "status is completed"
+cos_get input.md
+check "input.md contains 'DocLayNet'" grep -q DocLayNet <<<"${BODY}"
+cos_get input.json
+check "input.json is a DoclingDocument" [ "$(jq -r .schema_name <<<"${BODY}" 2>/dev/null)" == DoclingDocument ]
 
 echo
 (( FAILURES == 0 )) || die "${FAILURES} check(s) failed"

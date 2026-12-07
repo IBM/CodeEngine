@@ -2,14 +2,12 @@
 # ---------------------------------------------------------------------------
 # test — end-to-end check of the deployed function. Exits != 0 on failure.
 #
-# Uploads a local PDF with ./upload and converts it in one batch together with
-# a PDF URL, a broken URL and a missing upload. Then checks the results and the
-# error handling.
+# Uploads a PDF with POST /tasks, follows Content-Location with GET until the
+# result is there, then checks both formats and the error handling.
 #
 # Usage:
 #   ./test                       # endpoint and token via ibmcloud
 #   FN_URL=… API_TOKEN=… ./test
-#   SKIP_UPLOAD=1 ./test         # without the uploaded PDF (no rclone needed)
 #   RESULT_TIMEOUT=1800 ./test   # wait longer for a cold fleet (default 900 s)
 # ---------------------------------------------------------------------------
 set -euo pipefail
@@ -19,102 +17,62 @@ source "${SCRIPT_DIR}/lib.sh"
 
 require_tools curl jq
 RESULT_TIMEOUT="${RESULT_TIMEOUT:-900}"
-TEST_URL="${TEST_URL:-https://arxiv.org/pdf/2206.01062}"   # DocLayNet paper, 9 pages
-TEST_EXPECT="${TEST_EXPECT:-DocLayNet}"                   # must appear in its Markdown
-BROKEN_URL="https://arxiv.org/pdf/0000.00000"             # 404
-TEST_UPLOAD="${TEST_UPLOAD:-${SCRIPT_DIR}/../../../data/input/docling/pdfs/2305.03393v1-pg9.pdf}"
-SKIP_UPLOAD="${SKIP_UPLOAD:-0}"
-FN_URL="${FN_URL:-}"
-API_TOKEN="${API_TOKEN:-}"
-
-[[ -n "${FN_URL}" ]]    || FN_URL=$(ibmcloud ce fn get --name "${FN_NAME}" --output json | jq -r '.endpoint // empty')
-[[ -n "${API_TOKEN}" ]] || API_TOKEN=$(read_api_token || true)
+PDFS="${SCRIPT_DIR}/../../../data/input/docling/pdfs"
+TEST_FILE="${PDFS}/2206.01062.pdf"     # DocLayNet paper, 4.3 MB
+LARGE_FILE="${PDFS}/2203.01017v2.pdf"  # 7.2 MB, above the 5 MB request limit
+UNKNOWN_TASK="00000000-0000-4000-8000-000000000000"
+FN_URL="${FN_URL:-$(ibmcloud ce fn get --name "${FN_NAME}" --output json | jq -r .endpoint)}"
+API_TOKEN="${API_TOKEN:-$(read_api_token)}"
 [[ -n "${FN_URL}" && -n "${API_TOKEN}" ]] || die "Endpoint or API token unknown; set FN_URL and API_TOKEN"
-FN_URL="${FN_URL%/}"
 msg "Endpoint: ${FN_URL}"
 
 FAILURES=0
-fail() { warn "FAIL: $*"; FAILURES=$((FAILURES + 1)); }
 check() {  # check <description> <command...>
   local description="$1"; shift
-  if "$@"; then ok "${description}"; else fail "${description}"; fi
+  if "$@"; then ok "${description}"; else warn "FAIL: ${description}"; FAILURES=$((FAILURES + 1)); fi
 }
 
-# call METHOD PATH [JSON] → HTTP_CODE, BODY (HTTP_CODE 000: network error)
+# call METHOD PATH [curl args...] → CODE, BODY, LOCATION (Content-Location header)
+HEADERS=$(mktemp)
+trap 'rm -f "${HEADERS}"' EXIT
 call() {
-  local out args=(-sS --max-time 150 -w '\n%{http_code}' -X "$1" "${FN_URL}$2" -H "Authorization: Bearer ${API_TOKEN}")
-  [[ $# -ge 3 ]] && args+=(-H 'Content-Type: application/json' -d "$3")
-  out=$(curl "${args[@]}") || out=$'curl failed\n000'
-  HTTP_CODE=$(tail -n1 <<<"${out}")
+  local out
+  out=$(curl -sS --max-time 150 -D "${HEADERS}" -w '\n%{http_code}' -X "$1" "${FN_URL%/}$2" \
+          -H "Authorization: Bearer ${API_TOKEN}" "${@:3}") || out=$'\n000'
+  CODE=$(tail -n1 <<<"${out}")
   BODY=$(sed '$d' <<<"${out}")
+  LOCATION=$(awk 'tolower($1) == "content-location:" {print $2}' "${HEADERS}" | tr -d '\r')
 }
-
 expect() {  # expect <code> <description>
-  if [[ "${HTTP_CODE}" == "$1" ]]; then ok "$2 (HTTP $1)"; else fail "$2: expected HTTP $1, got ${HTTP_CODE}: ${BODY:0:300}"; fi
+  check "$2 (HTTP $1${CODE/#$1/})" [ "${CODE}" == "$1" ]
 }
 
-# ── Batch ────────────────────────────────────────────────────────────────────
-UPLOADED='{"documents_cos": []}'
-if [[ "${SKIP_UPLOAD}" != "1" ]]; then
-  step "Upload ${TEST_UPLOAD##*/}"
-  UPLOADED=$("${SCRIPT_DIR}/upload" --folder test "${TEST_UPLOAD}") || die "upload failed (SKIP_UPLOAD=1 skips it)"
-fi
-WITH_UPLOAD=$(jq 'any(.documents_cos[]; true)' <<<"${UPLOADED}")
-MISSING_DOC=$([[ "${WITH_UPLOAD}" == true ]] && echo 3 || echo 2)   # documents: URL, broken URL, [upload], missing upload
-
-step "Create batch: PDF URL, broken URL,$([[ "${WITH_UPLOAD}" == true ]] && echo ' uploaded PDF,') missing upload"
-call POST /batches "$(jq -c --arg a "${TEST_URL}" --arg b "${BROKEN_URL}" \
-  '{documents_url: [$a, $b], documents_cos: (.documents_cos + ["test/does-not-exist.pdf"])}' <<<"${UPLOADED}")"
-expect 202 "create batch"
-BATCH=$(jq -r '.batch_id // empty' <<<"${BODY}" 2>/dev/null) || true
-[[ -n "${BATCH}" ]] || die "no batch_id in response"
-msg "Batch ${BATCH} (also the fleet batch name)"
-
-step "Wait up to ${RESULT_TIMEOUT}s (a cold fleet first boots a worker and loads docling-serve)"
-deadline=$(( $(date +%s) + RESULT_TIMEOUT ))
-STATUS=""
-while (( $(date +%s) < deadline )); do
-  call GET "/batches/${BATCH}"
-  if [[ "${HTTP_CODE}" == "200" ]]; then
-    STATUS=$(jq -r .status <<<"${BODY}")
-    msg "$(date +%H:%M:%S)  ${STATUS}: $(jq -r '"\(.completed) completed, \(.failed) failed, \(.pending) pending"' <<<"${BODY}")"
-    [[ "${STATUS}" == "running" ]] || break
-  elif [[ "${HTTP_CODE}" != "000" ]]; then
-    fail "batch status: HTTP ${HTTP_CODE}: ${BODY:0:300}"; break
-  fi
-  sleep 15
+step "POST /tasks with ${TEST_FILE##*/}"
+started=$(date +%s)
+call POST /tasks -F "file=@${TEST_FILE}"
+TASK="${LOCATION}"
+[[ -n "${TASK}" ]] || die "no Content-Location (HTTP ${CODE}): ${BODY:0:300}"
+msg "HTTP ${CODE} after $(( $(date +%s) - started ))s, task ${TASK}"
+while [[ "${CODE}" == 202 ]] && (( $(date +%s) - started < RESULT_TIMEOUT )); do
+  sleep 10
+  call GET "${TASK}"
+  msg "$(date +%H:%M:%S)  HTTP ${CODE}"
 done
-jq . <<<"${BODY}" 2>/dev/null || true
-doc_status() { jq -r ".documents[$1].status" <<<"${BODY}" 2>/dev/null; }
-check "batch completed_with_errors"     [ "${STATUS}" == "completed_with_errors" ]
-check "document 0 (URL) completed"      [ "$(doc_status 0)" == "completed" ]
-check "document 1 (broken URL) failed"  [ "$(doc_status 1)" == "failed" ]
-[[ "${WITH_UPLOAD}" == true ]] && check "document 2 (upload) completed" [ "$(doc_status 2)" == "completed" ]
-check "document ${MISSING_DOC} (missing upload) failed" [ "$(doc_status "${MISSING_DOC}")" == "failed" ]
+expect 200 "Markdown"
+check "Markdown contains 'DocLayNet'" grep -q DocLayNet <<<"${BODY}"
+call GET "${TASK}?format=json"; expect 200 "DoclingDocument JSON"
+check "schema_name is DoclingDocument" [ "$(jq -r .schema_name <<<"${BODY}" 2>/dev/null)" == DoclingDocument ]
 
-# ── Results ──────────────────────────────────────────────────────────────────
-step "Results"
-call GET "/batches/${BATCH}/documents/0";               expect 200 "Markdown"
-check "Markdown contains '${TEST_EXPECT}'" grep -q "${TEST_EXPECT}" <<<"${BODY}"
-call GET "/batches/${BATCH}/documents/0?format=json";   expect 200 "DoclingDocument JSON"
-check "schema_name is DoclingDocument" [ "$(jq -r .schema_name <<<"${BODY}" 2>/dev/null)" == "DoclingDocument" ]
-call GET "/batches/${BATCH}/documents/1";               expect 422 "failed document"
-if [[ "${WITH_UPLOAD}" == true ]]; then
-  call GET "/batches/${BATCH}/documents/2";             expect 200 "Markdown of the upload"
-fi
-call GET "/batches/${BATCH}/documents/7";               expect 404 "document number out of range"
-
-# ── Errors ───────────────────────────────────────────────────────────────────
 step "Error handling"
-call POST /batches '{"documents_url": []}';                           expect 400 "no documents"
-call POST /batches '{"documents_url": ["http://example.com/a.pdf"]}'; expect 400 "non-https URL"
-call POST /batches '{"documents_cos": ["../secret.pdf"]}';            expect 400 "key outside uploads/"
-call POST /batches "$(jq -cn '{documents_url: [range(101) | "https://example.com/\(.).pdf"]}')"; expect 413 "too many documents"
-call GET  /batches/b-00000000000000000000000000000000;                expect 404 "unknown batch"
-call GET  /batches/not-a-batch;                                       expect 400 "invalid batch id"
-call GET  /batches;                                                   expect 405 "GET /batches"
-call GET  /;                                                          expect 404 "unknown path"
-API_TOKEN=wrong call GET /batches/b-00000000000000000000000000000000; expect 401 "wrong API token"
+call POST /tasks -F "file=@${SCRIPT_DIR}/README.md";                               expect 400 "file is no PDF"
+call POST /tasks -F "document=@${TEST_FILE}";                                       expect 400 "wrong field name"
+call POST /tasks -H 'Content-Type: application/pdf' --data-binary "@${TEST_FILE}"; expect 400 "no multipart/form-data"
+call POST /tasks -F "file=@${LARGE_FILE}";                                          expect 413 "PDF above 5 MB (Code Engine)"
+call GET "/tasks/${UNKNOWN_TASK}";                                                  expect 404 "unknown task"
+call GET "/tasks/${UNKNOWN_TASK}?format=pdf";                                       expect 400 "invalid format"
+call GET /tasks/not-a-task;                                                         expect 400 "invalid task id"
+call GET /tasks;                                                                    expect 405 "GET /tasks"
+API_TOKEN=wrong call GET "/tasks/${UNKNOWN_TASK}";                                  expect 401 "wrong API token"
 
 echo
 (( FAILURES == 0 )) || die "${FAILURES} check(s) failed"
