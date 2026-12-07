@@ -27,7 +27,6 @@ function is a single Python file without dependencies.
 | [`lib.sh`](lib.sh)                             | Shared names and helpers; prints every `ibmcloud` call |
 | [`function/__main__.py`](function/__main__.py) | The function, deployed as inline code                  |
 | [`tests/`](tests)                              | Unit tests; no cloud, no Docling needed                |
-| [`bruno/`](bruno)                              | [Bruno](https://www.usebruno.com/) collection for the API |
 
 ## Deploy
 
