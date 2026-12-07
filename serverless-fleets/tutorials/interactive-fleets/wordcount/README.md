@@ -21,18 +21,15 @@ flowchart LR
 | File                                           | Purpose                                                       |
 | ---------------------------------------------- | ------------------------------------------------------------- |
 | [`deploy`](deploy)                             | Builds the task image, creates fleet, trusted profile, API token and function |
-| [`test`](test) / [`test-fleet`](test-fleet)    | End-to-end checks through the function / of the fleet alone   |
 | [`clean`](clean)                               | Deletes everything `deploy` created                           |
-| [`lib.sh`](lib.sh)                             | Shared names and helpers; prints every `ibmcloud` call        |
 | [`function/__main__.py`](function/__main__.py) | The function, deployed as inline code                         |
 | [`task-container/`](task-container)            | Task image (distroless Python) with `process()`               |
-| [`tests/`](tests)                              | Unit tests; no cloud needed                                   |
 
 ## Deploy
 
 Prerequisites:
 
-- IBM Cloud CLI with the `code-engine` plugin, `jq`, `openssl`, `curl`, `python3`
+- IBM Cloud CLI with the `code-engine` plugin, `jq`, `openssl`, `curl`
 - The fleet sandbox from [`../../../init-fleet-sandbox`](../../../init-fleet-sandbox) (data stores
   `fleet-task-store` and `fleet-output-store`, subnet pool `fleet-subnetpool`, registry
   secret `ce-auto-icr-private-eu-de`)
@@ -42,7 +39,6 @@ Prerequisites:
 ```bash
 export ICR_NAMESPACE=<namespace>
 ./deploy
-./test
 ```
 
 `deploy` keeps an existing fleet; after changing `process()`, run `./clean` and
@@ -112,10 +108,26 @@ on it.
 
 ## Testing
 
+With `FN_URL` and `API_TOKEN` from [API](#api):
+
 ```bash
-python3 -m unittest discover -s tests   # unit tests
-./test                                  # through the function
-./test-fleet                            # the fleet alone
+AUTH="Authorization: Bearer $API_TOKEN"
+
+curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -H 'Content-Type: application/json' \
+     -d '{"name": "Alice", "city": "Berlin"}'                 # 200 with word_count 2, or 202 on a cold fleet
+curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                  # repeat until 200
+
+curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -H 'Content-Type: application/json' -d '{}'   # 400
+curl -i "$FN_URL/tasks" -H "Authorization: Bearer wrong"     # 401
+```
+
+The fleet and its tasks:
+
+```bash
+FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-wordcount") | .id')
+ibmcloud ce fleet get --id "$FLEET_ID"
+ibmcloud ce fleet task list --fleet-id "$FLEET_ID"     # task states; the index is the task_id
+ibmcloud ce fleet worker list --fleet-id "$FLEET_ID"   # workers; empty while the fleet is idle
 ```
 
 ## Security and retention

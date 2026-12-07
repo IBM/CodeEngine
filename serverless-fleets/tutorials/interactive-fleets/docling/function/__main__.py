@@ -125,13 +125,10 @@ def _cos_put(key: str, data: bytes) -> None:
     _check(status, body, f"COS PUT {key}")
 
 
-def task_spec(task_id: str) -> dict:
-    return {"idx": task_id, "cmds": ["sh", "-c"], "args": [TASK_SCRIPT, "sh", f"/tasks/{task_id}"]}
-
-
 def _add_task(task_id: str) -> None:
     url = f"{CE_API_BASE_URL}/v2/projects/{CE_PROJECT_ID}/fleets/{FLEET_ID}/add_tasks?version=2025-07-10"
-    spec = {"tasks_specification": {"json": [task_spec(task_id)]}}
+    task = {"idx": task_id, "cmds": ["sh", "-c"], "args": [TASK_SCRIPT, "sh", f"/tasks/{task_id}"]}
+    spec = {"tasks_specification": {"json": [task]}}
     status, body = _http("POST", url, {**_auth(), "Content-Type": "application/json"},
                          json.dumps(spec).encode(), 20)
     _check(status, body, "CE add_tasks")

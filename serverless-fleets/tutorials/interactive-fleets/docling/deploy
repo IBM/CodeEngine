@@ -13,8 +13,25 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=lib.sh
-source "${SCRIPT_DIR}/lib.sh"
+
+step() { echo; echo "═══ $* ═══"; }
+ok()   { echo "✔  $*"; }
+warn() { echo "⚠  $*" >&2; }
+die()  { echo "✘  $*" >&2; exit 1; }
+# Print every ibmcloud call (API token masked).
+ibmcloud() { echo "\$ ibmcloud $*" | sed -E 's/(API_TOKEN=)[^ ]+/\1***/' >&2; command ibmcloud "$@"; }
+
+NAME_PREFIX="${NAME_PREFIX:-interactive-docling}"
+FLEET_NAME="${NAME_PREFIX}"
+FN_NAME="${NAME_PREFIX}-fn"
+AUTH_SECRET_NAME="${NAME_PREFIX}-fn-auth"
+TRUSTED_PROFILE_NAME="${NAME_PREFIX}-fn-access"
+COS_PREFIX="${COS_PREFIX:-interactive-docling}"
+OUTPUT_STORE="${OUTPUT_STORE:-fleet-output-store}"   # data store of the bucket
+
+fleet_id() {
+  ibmcloud ce fleet list --output json | jq -r --arg n "${FLEET_NAME}" 'first(.fleets[]? | select(.name == $n) | .id) // empty'
+}
 
 TASKS_STATE_STORE="${TASKS_STATE_STORE:-fleet-task-store}"
 SUBNETPOOL="${SUBNETPOOL:-fleet-subnetpool}"
@@ -30,12 +47,14 @@ FN_RUNTIME="${FN_RUNTIME:-python-3.15}"
 MAX_EXECUTION_TIME="${MAX_EXECUTION_TIME:-120}"
 SKIP_PROFILE="${SKIP_PROFILE:-0}"
 
-require_tools ibmcloud jq openssl
-require_ce_project
+for tool in ibmcloud jq openssl; do type -P "${tool}" >/dev/null || die "${tool} is required"; done
+ibmcloud ce project current >/dev/null 2>&1 || die "Select a project: ibmcloud ce project select --name <project>"
 (( MAX_EXECUTION_TIME >= 30 && MAX_EXECUTION_TIME <= 120 )) || die "MAX_EXECUTION_TIME must be 30…120 (Code Engine maximum)"
-resolve_bucket
+PDS=$(ibmcloud ce pds get --name "${OUTPUT_STORE}" --output json) || die "Data store ${OUTPUT_STORE} not found"
+COS_BUCKET=$(jq -r .data.bucket_name <<<"${PDS}")
+COS_REGION=$(jq -r .data.bucket_location <<<"${PDS}")
 COS_ENDPOINT="https://s3.direct.${COS_REGION}.cloud-object-storage.appdomain.cloud"
-msg "Bucket: ${COS_ENDPOINT}/${COS_BUCKET}/${COS_PREFIX}/"
+echo "Bucket: ${COS_ENDPOINT}/${COS_BUCKET}/${COS_PREFIX}/"
 
 # ── 1. Fleet ─────────────────────────────────────────────────────────────────
 step "1/3  Fleet ${FLEET_NAME}"
@@ -114,5 +133,4 @@ cat <<EOF
   export API_TOKEN=\$(ibmcloud ce secret get --name ${AUTH_SECRET_NAME} --decode --output json | jq -r .data.API_TOKEN)
   curl -X POST "\$FN_URL/tasks" -H "Authorization: Bearer \$API_TOKEN" -F file=@document.pdf
 
-  ./test         # end-to-end check through the function
 EOF

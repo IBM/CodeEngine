@@ -106,14 +106,11 @@ def _read_result(task_id: str) -> dict | None:
         return None  # still being written
 
 
-def task_spec(task_id: str, data: dict) -> dict:
-    """The fleet task: the worker gets the input plus task_id as JSON in argv[1]."""
-    return {"idx": task_id, "args": [json.dumps({**data, "task_id": task_id})]}
-
-
 def _add_task(task_id: str, data: dict) -> None:
+    """One fleet task; the worker gets the input plus task_id as JSON in argv[1]."""
     url = f"{CE_API_BASE_URL}/v2/projects/{CE_PROJECT_ID}/fleets/{FLEET_ID}/add_tasks?version=2025-07-10"
-    spec = {"tasks_specification": {"json": [task_spec(task_id, data)]}}
+    task = {"idx": task_id, "args": [json.dumps({**data, "task_id": task_id})]}
+    spec = {"tasks_specification": {"json": [task]}}
     status, body = _http("POST", url, {**_auth(), "Content-Type": "application/json"},
                          json.dumps(spec).encode(), 20)
     _check(status, body, "CE add_tasks")

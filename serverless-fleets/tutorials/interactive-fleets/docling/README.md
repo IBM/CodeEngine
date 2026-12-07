@@ -22,17 +22,14 @@ function is a single Python file without dependencies.
 | File                                           | Purpose                                                |
 | ---------------------------------------------- | ------------------------------------------------------ |
 | [`deploy`](deploy)                             | Creates fleet, trusted profile, API token and function |
-| [`test`](test) / [`test-fleet`](test-fleet)    | End-to-end checks through the function / of the fleet alone |
 | [`clean`](clean)                               | Deletes everything `deploy` created                    |
-| [`lib.sh`](lib.sh)                             | Shared names and helpers; prints every `ibmcloud` call |
 | [`function/__main__.py`](function/__main__.py) | The function, deployed as inline code                  |
-| [`tests/`](tests)                              | Unit tests; no cloud, no Docling needed                |
 
 ## Deploy
 
 Prerequisites:
 
-- IBM Cloud CLI with the `code-engine` plugin, `jq`, `openssl`, `curl`, `python3`
+- IBM Cloud CLI with the `code-engine` plugin, `jq`, `openssl`, `curl`
 - The fleet sandbox from [`../../../init-fleet-sandbox`](../../../init-fleet-sandbox) (data stores
   `fleet-task-store` and `fleet-output-store`, subnet pool `fleet-subnetpool`)
 - A selected project: `ibmcloud ce project select --name <project>`
@@ -40,7 +37,6 @@ Prerequisites:
 
 ```bash
 ./deploy
-./test
 ```
 
 `deploy` keeps an existing fleet; `./clean` removes it. The trusted profile
@@ -106,8 +102,7 @@ the function uses none of them except 502.
 
 > The [Code Engine documentation](https://cloud.ibm.com/docs/codeengine?topic=codeengine-fun-work)
 > lists `multipart/form-data` as not supported for functions. The function reads the body
-> from `__ce_body` (base64 decoded) and the boundary from the `Content-Type` header;
-> `./test` shows whether uploads get through.
+> from `__ce_body` (base64 decoded) and the boundary from the `Content-Type` header.
 
 ## How it works
 
@@ -130,14 +125,29 @@ If tasks stay pending, check `ibmcloud ce fleet worker list --fleet-id <id>`.
 
 ## Testing
 
+With `FN_URL` and `API_TOKEN` from [API](#api), in this folder:
+
 ```bash
-python3 -m unittest discover -s tests   # unit tests, incl. the task script with a fake docling
-./test                                  # through the function
-./test-fleet                            # the fleet alone
+PDF=../../../data/input/docling/pdfs/2206.01062.pdf
+AUTH="Authorization: Bearer $API_TOKEN"
+
+curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -F file=@$PDF       # 200 Markdown, or 202 on a cold fleet
+curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                     # repeat until 200
+curl -s "$FN_URL/tasks/<task_id>?format=json" -H "$AUTH" | jq .schema_name   # "DoclingDocument"
+
+curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -F file=@README.md  # 400: no PDF
+curl -i "$FN_URL/tasks/00000000-0000-4000-8000-000000000000" -H "$AUTH"   # 404
+curl -i "$FN_URL/tasks" -H "Authorization: Bearer wrong"        # 401
 ```
 
-Both end-to-end tests convert `data/input/docling/pdfs/2206.01062.pdf` and wait up to
-15 minutes (`RESULT_TIMEOUT`) for a cold fleet.
+The fleet and its tasks:
+
+```bash
+FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-docling") | .id')
+ibmcloud ce fleet get --id "$FLEET_ID"
+ibmcloud ce fleet task list --fleet-id "$FLEET_ID"     # task states; the index is the task_id
+ibmcloud ce fleet worker list --fleet-id "$FLEET_ID"   # workers; empty while the fleet is idle
+```
 
 ## Security and retention
 

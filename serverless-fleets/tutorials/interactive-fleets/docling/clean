@@ -6,9 +6,17 @@
 # Usage: ./clean [-y]
 # ---------------------------------------------------------------------------
 set -euo pipefail
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=lib.sh
-source "${SCRIPT_DIR}/lib.sh"
+
+step() { echo; echo "═══ $* ═══"; }
+ok()   { echo "✔  $*"; }
+warn() { echo "⚠  $*" >&2; }
+die()  { echo "✘  $*" >&2; exit 1; }
+
+NAME_PREFIX="${NAME_PREFIX:-interactive-docling}"
+FLEET_NAME="${NAME_PREFIX}"
+FN_NAME="${NAME_PREFIX}-fn"
+AUTH_SECRET_NAME="${NAME_PREFIX}-fn-auth"
+TRUSTED_PROFILE_NAME="${NAME_PREFIX}-fn-access"
 
 ASSUME_YES=0
 for arg in "$@"; do
@@ -19,12 +27,14 @@ for arg in "$@"; do
   esac
 done
 [[ "${ASSUME_YES}" == "1" || -t 0 ]] || die "No terminal for confirmation prompts; use -y"
-require_tools ibmcloud jq
-require_ce_project
+for tool in ibmcloud jq; do type -P "${tool}" >/dev/null || die "${tool} is required"; done
+ibmcloud ce project current >/dev/null 2>&1 || die "Select a project: ibmcloud ce project select --name <project>"
 
 FAILURES=0
 run() {  # run <command...> — asks first unless -y
-  if [[ "${ASSUME_YES}" != "1" ]]; then
+  if [[ "${ASSUME_YES}" == "1" ]]; then
+    echo "\$ $*"
+  else
     local answer
     read -r -p "Run '$(printf '%q ' "$@")'? [y/N/q] " answer </dev/tty
     case "${answer}" in
@@ -39,14 +49,14 @@ run() {  # run <command...> — asks first unless -y
 step "Function, secret and fleet"
 run ibmcloud ce fn delete --name "${FN_NAME}" --force --ignore-not-found
 run ibmcloud ce secret delete --name "${AUTH_SECRET_NAME}" --force --ignore-not-found
-FLEET_ID=$(fleet_id)
-if [[ -n "${FLEET_ID}" ]]; then run ibmcloud ce fleet delete --id "${FLEET_ID}" --force; else msg "No fleet ${FLEET_NAME}"; fi
+FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r --arg n "${FLEET_NAME}" 'first(.fleets[]? | select(.name == $n) | .id) // empty')
+if [[ -n "${FLEET_ID}" ]]; then run ibmcloud ce fleet delete --id "${FLEET_ID}" --force; else echo "No fleet ${FLEET_NAME}"; fi
 
 step "Trusted profile"
 if ibmcloud iam trusted-profile "${TRUSTED_PROFILE_NAME}" >/dev/null 2>&1; then
   run ibmcloud iam trusted-profile-delete "${TRUSTED_PROFILE_NAME}" --force
 else
-  msg "No trusted profile ${TRUSTED_PROFILE_NAME}"
+  echo "No trusted profile ${TRUSTED_PROFILE_NAME}"
 fi
 
 echo
