@@ -7,8 +7,8 @@ interactive-wordcount — Code Engine Function (Python standard library only).
 Both answer the same: 200 with the task's result, or 202 {"task_id"} while it runs.
 Responses about a task carry the header Content-Location: /tasks/{task_id}.
 
-POST adds one fleet task and waits for its result as long as the function's time limit
-allows. GET looks once. The task writes its result to COS as <COS_PREFIX>/<task_id>.json.
+POST adds one fleet task. Both wait for the result as long as the function's time limit
+allows. The task writes its result to COS as <COS_PREFIX>/<task_id>.json.
 """
 
 import hmac
@@ -149,20 +149,25 @@ def _answer(task_id: str, result: dict | None) -> dict:
     return _response(200, result, task_id)
 
 
-def _post(params: dict, deadline: float) -> dict:
-    data = _input(params)
-    task_id = str(uuid.uuid4())
-    _add_task(task_id, data)
-    print(f"[fn] task {task_id} added", flush=True)
+def _wait(task_id: str, deadline: float) -> dict:
+    """The answer once the result is there, or 202 at the deadline."""
     while (result := _read_result(task_id)) is None and time.monotonic() + POLL_INTERVAL < deadline:
         time.sleep(POLL_INTERVAL)
     return _answer(task_id, result)
 
 
-def _get(task_id: str) -> dict:
+def _post(params: dict, deadline: float) -> dict:
+    data = _input(params)
+    task_id = str(uuid.uuid4())
+    _add_task(task_id, data)
+    print(f"[fn] task {task_id} added", flush=True)
+    return _wait(task_id, deadline)
+
+
+def _get(task_id: str, deadline: float) -> dict:
     if not TASK_ID_RE.match(task_id):
         raise InputError("invalid task id")
-    return _answer(task_id, _read_result(task_id))
+    return _wait(task_id, deadline)
 
 
 def main(params: dict) -> dict:
@@ -181,9 +186,10 @@ def main(params: dict) -> dict:
     if (method, len(parts)) not in (("POST", 1), ("GET", 2)):
         return _response(405, {"error": "use POST /tasks or GET /tasks/{task_id}"})
     try:
+        deadline = started + MAX_EXECUTION_TIME - WAIT_MARGIN
         if method == "POST":
-            return _post(params, started + MAX_EXECUTION_TIME - WAIT_MARGIN)
-        return _get(parts[1])
+            return _post(params, deadline)
+        return _get(parts[1], deadline)
     except InputError as exc:
         return _response(400, {"error": str(exc)})
     except UpstreamError as exc:

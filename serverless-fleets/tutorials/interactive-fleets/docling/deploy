@@ -16,7 +16,6 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 step() { echo; echo "═══ $* ═══"; }
 ok()   { echo "✔  $*"; }
-warn() { echo "⚠  $*" >&2; }
 die()  { echo "✘  $*" >&2; exit 1; }
 # Print every ibmcloud call (API token masked).
 ibmcloud() { echo "\$ ibmcloud $*" | sed -E 's/(API_TOKEN=)[^ ]+/\1***/' >&2; command ibmcloud "$@"; }
@@ -45,7 +44,6 @@ FLEET_MIN_SCALE="${FLEET_MIN_SCALE:-0}"
 FLEET_SCALE_DOWN_DELAY="${FLEET_SCALE_DOWN_DELAY:-300}"
 FN_RUNTIME="${FN_RUNTIME:-python-3.15}"
 MAX_EXECUTION_TIME="${MAX_EXECUTION_TIME:-120}"
-SKIP_PROFILE="${SKIP_PROFILE:-0}"
 
 for tool in ibmcloud jq openssl; do type -P "${tool}" >/dev/null || die "${tool} is required"; done
 ibmcloud ce project current >/dev/null 2>&1 || die "Select a project: ibmcloud ce project select --name <project>"
@@ -81,32 +79,28 @@ fi
 # The function exchanges its compute resource token for an IAM token of this profile:
 # Writer on the project (add_tasks), Content Reader + Object Writer on the bucket.
 step "2/3  Trusted profile ${TRUSTED_PROFILE_NAME}"
-if [[ "${SKIP_PROFILE}" == "1" ]]; then
-  warn "SKIP_PROFILE=1 — assuming profile, link and policies exist"
+PROJECT=$(ibmcloud ce project get --name "$(ibmcloud ce project current --output json | jq -r .name)" --output json)
+PROJECT_CRN=$(jq -r .crn <<<"${PROJECT}")
+PROJECT_GUID=$(jq -r .guid <<<"${PROJECT}")
+if [[ -n "${COS_INSTANCE_NAME:-}" ]]; then
+  COS_INSTANCE_GUID=$(ibmcloud resource service-instance "${COS_INSTANCE_NAME}" --output json | jq -r '.[0].guid')
 else
-  PROJECT=$(ibmcloud ce project get --name "$(ibmcloud ce project current --output json | jq -r .name)" --output json)
-  PROJECT_CRN=$(jq -r .crn <<<"${PROJECT}")
-  PROJECT_GUID=$(jq -r .guid <<<"${PROJECT}")
-  if [[ -n "${COS_INSTANCE_NAME:-}" ]]; then
-    COS_INSTANCE_GUID=$(ibmcloud resource service-instance "${COS_INSTANCE_NAME}" --output json | jq -r '.[0].guid')
-  else
-    COS_INSTANCES=$(ibmcloud resource service-instances --service-name cloud-object-storage --output json)
-    [[ $(jq length <<<"${COS_INSTANCES}") == 1 ]] || die "Several COS instances; set COS_INSTANCE_NAME"
-    COS_INSTANCE_GUID=$(jq -r '.[0].guid' <<<"${COS_INSTANCES}")
-  fi
-
-  if ! ibmcloud iam trusted-profile "${TRUSTED_PROFILE_NAME}" >/dev/null 2>&1; then
-    ibmcloud iam trusted-profile-create "${TRUSTED_PROFILE_NAME}"
-    ibmcloud iam trusted-profile-link-create "${TRUSTED_PROFILE_NAME}" --name "ce-fn-${FN_NAME}" \
-      --cr-type CE --link-crn "${PROJECT_CRN}" --link-component-type function --link-component-name "${FN_NAME}"
-    ibmcloud iam trusted-profile-policy-create "${TRUSTED_PROFILE_NAME}" \
-      --roles Writer --service-name codeengine --service-instance "${PROJECT_GUID}"
-    ibmcloud iam trusted-profile-policy-create "${TRUSTED_PROFILE_NAME}" \
-      --roles "Content Reader,Object Writer" --service-name cloud-object-storage \
-      --service-instance "${COS_INSTANCE_GUID}" --resource-type bucket --resource "${COS_BUCKET}"
-  fi
-  ok "Trusted profile ready"
+  COS_INSTANCES=$(ibmcloud resource service-instances --service-name cloud-object-storage --output json)
+  [[ $(jq length <<<"${COS_INSTANCES}") == 1 ]] || die "Several COS instances; set COS_INSTANCE_NAME"
+  COS_INSTANCE_GUID=$(jq -r '.[0].guid' <<<"${COS_INSTANCES}")
 fi
+
+if ! ibmcloud iam trusted-profile "${TRUSTED_PROFILE_NAME}" >/dev/null 2>&1; then
+  ibmcloud iam trusted-profile-create "${TRUSTED_PROFILE_NAME}"
+  ibmcloud iam trusted-profile-link-create "${TRUSTED_PROFILE_NAME}" --name "ce-fn-${FN_NAME}" \
+    --cr-type CE --link-crn "${PROJECT_CRN}" --link-component-type function --link-component-name "${FN_NAME}"
+  ibmcloud iam trusted-profile-policy-create "${TRUSTED_PROFILE_NAME}" \
+    --roles Writer --service-name codeengine --service-instance "${PROJECT_GUID}"
+  ibmcloud iam trusted-profile-policy-create "${TRUSTED_PROFILE_NAME}" \
+    --roles "Content Reader,Object Writer" --service-name cloud-object-storage \
+    --service-instance "${COS_INSTANCE_GUID}" --resource-type bucket --resource "${COS_BUCKET}"
+fi
+ok "Trusted profile ready"
 
 # ── 3. API token and function ────────────────────────────────────────────────
 step "3/3  Function ${FN_NAME}"

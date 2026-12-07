@@ -1,12 +1,7 @@
 # interactive-wordcount
 
-An HTTP API in front of IBM Code Engine Fleets: you send a JSON object, a fleet task
-processes it, and you get the result back in the same request if it finishes within the
-function's time limit; otherwise you get a task id and fetch the result later.
-
-The task does a trivial "enrichment" (word and character counts, reversed keys). Replace
-`process()` in [`task-container/entrypoint.py`](task-container/entrypoint.py) with your
-own workload. [`../docling`](../docling) uses the same structure to convert PDFs.
+A simple example of an HTTP API on IBM Code Engine Fleets: a fleet task counts the words
+and characters of a JSON object.
 
 ```mermaid
 flowchart LR
@@ -16,129 +11,95 @@ flowchart LR
     Fn -->|"read result"| COS
 ```
 
-## Files
-
-| File                                           | Purpose                                                       |
-| ---------------------------------------------- | ------------------------------------------------------------- |
-| [`deploy`](deploy)                             | Builds the task image, creates fleet, trusted profile, API token and function |
-| [`clean`](clean)                               | Deletes everything `deploy` created                           |
-| [`function/__main__.py`](function/__main__.py) | The function, deployed as inline code                         |
-| [`task-container/`](task-container)            | Task image (distroless Python) with `process()`               |
-
-## Deploy
+## Deployment
 
 Prerequisites:
 
 - IBM Cloud CLI with the `code-engine` plugin, `jq`, `openssl`, `curl`
-- The fleet sandbox from [`../../../init-fleet-sandbox`](../../../init-fleet-sandbox) (data stores
-  `fleet-task-store` and `fleet-output-store`, subnet pool `fleet-subnetpool`, registry
-  secret `ce-auto-icr-private-eu-de`)
+- The fleet sandbox from [`../../../init-fleet-sandbox`](../../../init-fleet-sandbox)
 - A selected project: `ibmcloud ce project select --name <project>`
-- Permission to create IAM trusted profiles, or `SKIP_PROFILE=1` after an admin ran `deploy`
 
 ```bash
 export ICR_NAMESPACE=<namespace>
 ./deploy
 ```
 
-`deploy` keeps an existing fleet; after changing `process()`, run `./clean` and
-`./deploy`. The trusted profile `interactive-wordcount-fn-access` gets **Writer** on the
-project (`add_tasks`) and **Object Reader** on the bucket.
+`deploy` builds the task image and creates the fleet, a trusted profile (**Writer** on
+the project, **Object Reader** on the bucket), an API token and the function. It keeps an
+existing fleet.
 
-| Variable                              | Default                     | Description                                        |
-| ------------------------------------- | --------------------------- | -------------------------------------------------- |
-| `ICR_NAMESPACE`                       | **required**                | Container registry namespace                       |
-| `ICR_REGISTRY`                        | `private.de.icr.io`         | Registry host                                      |
-| `REGISTRY_SECRET`                     | `ce-auto-icr-private-eu-de` | Registry secret for build and fleet                |
-| `NAME_PREFIX`                         | `interactive-wordcount`     | Prefix of all resource names                       |
-| `COS_PREFIX`                          | `interactive-wordcount`     | Folder for results in the bucket                   |
-| `COS_INSTANCE_NAME`                   | the only COS instance       | COS instance of the bucket (IAM policy)            |
-| `FLEET_CPU` / `FLEET_MEMORY`          | `1` / `2G`                  | Per task                                           |
-| `FLEET_MIN_SCALE` / `FLEET_MAX_SCALE` | `0` / `2`                   | Tasks in parallel; `0` costs nothing when idle     |
-| `FLEET_SCALE_DOWN_DELAY`              | `300`                       | Idle seconds before workers are removed            |
-| `FN_RUNTIME`                          | `python-3.15`               | Function runtime                                   |
-| `MAX_EXECUTION_TIME`                  | `120`                       | Function time limit in seconds (Code Engine maximum) |
-| `SKIP_PROFILE`                        | `0`                         | `1`: leave the trusted profile alone               |
+| Variable                              | Default                     | Description                                    |
+| ------------------------------------- | --------------------------- | ---------------------------------------------- |
+| `ICR_NAMESPACE`                       | **required**                | Container registry namespace                   |
+| `ICR_REGISTRY`                        | `private.de.icr.io`         | Registry host                                  |
+| `REGISTRY_SECRET`                     | `ce-auto-icr-private-eu-de` | Registry secret for build and fleet            |
+| `NAME_PREFIX`                         | `interactive-wordcount`     | Prefix of all resource names                   |
+| `COS_PREFIX`                          | `interactive-wordcount`     | Folder for results in the bucket               |
+| `COS_INSTANCE_NAME`                   | the only COS instance       | COS instance of the bucket                     |
+| `FLEET_CPU` / `FLEET_MEMORY`          | `1` / `2G`                  | Per task                                       |
+| `FLEET_MIN_SCALE` / `FLEET_MAX_SCALE` | `0` / `2`                   | Tasks in parallel; `0` costs nothing when idle |
+| `FLEET_SCALE_DOWN_DELAY`              | `300`                       | Idle seconds before workers are removed        |
 
 ## API
 
 ```bash
-export FN_URL=$(ibmcloud ce fn get --name interactive-wordcount-fn --output json | jq -r .endpoint)
-export API_TOKEN=$(ibmcloud ce secret get --name interactive-wordcount-fn-auth --decode --output json | jq -r .data.API_TOKEN)
+FN_URL=$(ibmcloud ce fn get --name interactive-wordcount-fn --output json | jq -r .endpoint)
+API_TOKEN=$(ibmcloud ce secret get --name interactive-wordcount-fn-auth --decode --output json | jq -r .data.API_TOKEN)
+AUTH="Authorization: Bearer $API_TOKEN"
 
-curl -i -X POST "$FN_URL/tasks" -H "Authorization: Bearer $API_TOKEN" \
-     -H 'Content-Type: application/json' -d '{"name": "Alice", "city": "Berlin"}'
-curl "$FN_URL/tasks/<task_id>" -H "Authorization: Bearer $API_TOKEN"
+curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -H 'Content-Type: application/json' \
+     -d '{"name": "Alice", "city": "Berlin"}'                # 200 with word_count 2, or 202 {"task_id"}
+curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                 # waits again; repeat on 202
 ```
 
-| Request                 | Does                                                                     |
-| ----------------------- | ------------------------------------------------------------------------ |
-| `POST /tasks`           | Passes the JSON object (max. 64 KiB) to a new fleet task and waits for it |
-| `GET /tasks/{task_id}`  | Looks once whether the result is there                                   |
+| Request                | Does                                                                      |
+| ---------------------- | ------------------------------------------------------------------------- |
+| `POST /tasks`          | Passes the JSON object (max. 64 KiB) to a new fleet task and waits for it |
+| `GET /tasks/{task_id}` | Waits for the result of a running task                                    |
 
 Both answer the same, and responses about a task carry `Content-Location: /tasks/{task_id}`:
 
-| Code | Body                                                                                        |
-| ---- | ------------------------------------------------------------------------------------------- |
-| 200  | The task's result: `{"task_id", "status": "completed", "result", "finished_at", "processing_node"}` |
-| 202  | `{"task_id"}`: still running. An unknown task id looks the same, since nothing exists for it before the result |
-| 400  | `{"error"}`: no or too large JSON object, invalid task id, or `process()` failed            |
-| 401  | Missing or wrong API token                                                                  |
-| 404  | Unknown path                                                                                |
-| 405  | Wrong method                                                                                |
-| 502  | IAM, Code Engine API or COS failed, or the function is misconfigured                        |
+| Code | Body                                                                             |
+| ---- | -------------------------------------------------------------------------------- |
+| 200  | `{"task_id", "status": "completed", "result", "finished_at", "processing_node"}` |
+| 202  | `{"task_id"}`: still running, or an unknown task id                              |
+| 400  | `{"error"}`: invalid request, or the task failed                                 |
+| 401  | Missing or wrong API token                                                       |
+| 404  | Unknown path                                                                     |
+| 405  | Wrong method                                                                     |
+| 502  | IAM, Code Engine API or COS failed                                               |
 
-The server sets the wait: `POST` polls COS every 2 s until 15 s before the function's
-time limit (105 s). After a pause (`FLEET_MIN_SCALE=0`) the fleet first boots a worker,
-which takes minutes, so `POST` answers 202. Code Engine itself answers 413, 416, 299
-and other codes for platform errors; the function uses none of them except 502.
-
-Code Engine does not keep the order of the JSON fields, so `process()` must not depend
-on it.
+`POST` and `GET` poll COS every 2 s until 15 s before the function's time limit of
+120 s, then answer 202. If the fleet was idle for longer than `FLEET_SCALE_DOWN_DELAY`,
+it has no worker left: the first request starts one, which takes a few minutes.
 
 ## How it works
 
 1. `POST /tasks` adds one fleet task with index `<task_id>` and the input plus `task_id`
    as JSON in `argv[1]`.
-2. The task runs `process()` and writes `<COS_PREFIX>/<task_id>.json` to the COS mount
-   (via a temporary file and rename): `"status": "completed"` with `result`, or
-   `"failed"` with `error`. If the task crashes, nothing is written and the request
-   stays at 202; see `ibmcloud ce fleet task list --fleet-id <id>` and the fleet logs.
+2. The task counts the words and writes `<COS_PREFIX>/<task_id>.json` to the COS mount:
+   `"status": "completed"` with `result`, or `"failed"` with `error`. If the task
+   crashes, nothing is written and the request stays at 202.
 3. The function reads that file; a partly written file counts as still running.
 
-## Testing
-
-With `FN_URL` and `API_TOKEN` from [API](#api):
-
-```bash
-AUTH="Authorization: Bearer $API_TOKEN"
-
-curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -H 'Content-Type: application/json' \
-     -d '{"name": "Alice", "city": "Berlin"}'                 # 200 with word_count 2, or 202 on a cold fleet
-curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                  # repeat until 200
-
-curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -H 'Content-Type: application/json' -d '{}'   # 400
-curl -i "$FN_URL/tasks" -H "Authorization: Bearer wrong"     # 401
-```
-
-The fleet and its tasks:
+To see what the fleet does:
 
 ```bash
 FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-wordcount") | .id')
-ibmcloud ce fleet get --id "$FLEET_ID"
 ibmcloud ce fleet task list --fleet-id "$FLEET_ID"     # task states; the index is the task_id
 ibmcloud ce fleet worker list --fleet-id "$FLEET_ID"   # workers; empty while the fleet is idle
 ```
 
 ## Security and retention
 
-- The API token is the only protection of the public function; with it and a task id,
-  anyone can read that result.
+- The API token is the only protection of the public function.
 - The trusted profile may add tasks to every fleet of the project and read the bucket.
-- Results stay in the bucket. Add a COS lifecycle rule for the prefix
-  `interactive-wordcount/` or delete them yourself.
+- Results stay in the bucket; add a COS lifecycle rule for `interactive-wordcount/` or
+  delete them yourself.
 
 ## Cleanup
+
+`clean` deletes everything `deploy` created (function, API token secret, fleet, buildruns and trusted profile); the bucket content stays.
 
 ```bash
 ./clean                                  # asks before every step
