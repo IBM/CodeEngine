@@ -44,7 +44,7 @@ TRUSTED_PROFILE_NAME="${NAME_PREFIX}-fn-access"
 BUILDRUN_PREFIX="${NAME_PREFIX}-build-"
 IMAGE_REPO="${NAME_PREFIX}-task"
 ICR_REGISTRY="${ICR_REGISTRY:-private.de.icr.io}"
-COS_PREFIX="${COS_PREFIX:-interactive-fleet-result}"  # 1-day lifecycle rule from init-fleet-sandbox
+COS_PREFIX="${COS_PREFIX:-interactive-wordcount}"
 OUTPUT_STORE="${OUTPUT_STORE:-fleet-output-store}"   # PDS of the bucket
 
 fleet_id() {

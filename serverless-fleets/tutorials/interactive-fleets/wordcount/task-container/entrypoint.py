@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 RESULTS_DIR = os.environ.get("RESULTS_DIR", "/data/results")
-COS_PREFIX = os.environ.get("COS_PREFIX", "interactive-fleet-result").strip("/")
+COS_PREFIX = os.environ.get("COS_PREFIX", "interactive-wordcount").strip("/")
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 

@@ -1,8 +1,8 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
 # clean — delete everything ./deploy created: function, API token secret, fleet,
-# buildruns, trusted profile and, with --images, the task images. Results in the
-# bucket expire after one day (lifecycle rule of init-fleet-sandbox).
+# buildruns, trusted profile and, with --images, the task images. The bucket
+# content stays (README, "Security and retention").
 #
 # Usage: ./clean [-y] [--images]
 # ---------------------------------------------------------------------------

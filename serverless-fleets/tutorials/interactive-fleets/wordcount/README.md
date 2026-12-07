@@ -55,7 +55,7 @@ project (`add_tasks`) and **Object Reader** on the bucket.
 | `ICR_REGISTRY`                        | `private.de.icr.io`         | Registry host                                      |
 | `REGISTRY_SECRET`                     | `ce-auto-icr-private-eu-de` | Registry secret for build and fleet                |
 | `NAME_PREFIX`                         | `interactive-wordcount`     | Prefix of all resource names                       |
-| `COS_PREFIX`                          | `interactive-fleet-result`  | Folder for results in the bucket                   |
+| `COS_PREFIX`                          | `interactive-wordcount`     | Folder for results in the bucket                   |
 | `COS_INSTANCE_NAME`                   | the only COS instance       | COS instance of the bucket (IAM policy)            |
 | `FLEET_CPU` / `FLEET_MEMORY`          | `1` / `2G`                  | Per task                                           |
 | `FLEET_MIN_SCALE` / `FLEET_MAX_SCALE` | `0` / `2`                   | Tasks in parallel; `0` costs nothing when idle     |
@@ -123,6 +123,8 @@ python3 -m unittest discover -s tests   # unit tests
 - The API token is the only protection of the public function; with it and a task id,
   anyone can read that result.
 - The trusted profile may add tasks to every fleet of the project and read the bucket.
+- Results stay in the bucket. Add a COS lifecycle rule for the prefix
+  `interactive-wordcount/` or delete them yourself.
 
 ## Cleanup
 
