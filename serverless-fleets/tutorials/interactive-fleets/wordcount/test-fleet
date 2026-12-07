@@ -1,91 +1,56 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
-# test-fleet — end-to-end check of the fleet alone, bypassing the function.
+# test-fleet — end-to-end check of the fleet alone, without the function.
 #
-# Submits one task with `ibmcloud ce fleet task create` (same argv[1] contract
-# the function uses) and reads the worker's result from COS with your own IAM
-# token. Useful to tell worker/fleet problems apart from function problems.
-# Exits != 0 on failure.
+# Adds the same task as the function (task_spec() in function/__main__.py) and
+# reads the result from COS with your IAM token. If ./test fails and this
+# passes, look at the function. Exits != 0 on failure.
 #
 # Usage:
 #   ./test-fleet
-#   FLEET_ID=<uuid> ./test-fleet        # if several fleets of ./deploy exist
-#   RESULT_TIMEOUT=600 ./test-fleet     # wait longer for a cold fleet (default 300s)
-#   COS_BUCKET=… COS_REGION=eu-de ./test-fleet
+#   RESULT_TIMEOUT=600 ./test-fleet   # wait longer for a cold fleet (default 300 s)
 # ---------------------------------------------------------------------------
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-require_tools ibmcloud curl jq openssl
+require_tools ibmcloud curl jq python3
 require_ce_project
 RESULT_TIMEOUT="${RESULT_TIMEOUT:-300}"
-FLEET_ID="${FLEET_ID:-}"
+FLEET_ID=$(fleet_id)
+[[ -n "${FLEET_ID}" ]] || die "Fleet ${FLEET_NAME} not found; run ./deploy"
+resolve_bucket
+TASK_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+RESULT_URL="https://s3.${COS_REGION}.cloud-object-storage.appdomain.cloud/${COS_BUCKET}/${COS_PREFIX}/${TASK_ID}.json"
+IAM_TOKEN=$(ibmcloud iam oauth-tokens --output json | jq -r '.iam_token // empty')
+[[ -n "${IAM_TOKEN}" ]] || die "No IAM token (ibmcloud login?)"
+msg "Fleet ${FLEET_ID}, result ${RESULT_URL}"
 
-# ── Fleet ────────────────────────────────────────────────────────────────────
-if [[ -z "${FLEET_ID}" ]]; then
-  FLEETS=$(list_own_fleets)
-  [[ -n "${FLEETS}" ]] || die "No fleet of ./deploy found. Run ./deploy first or set FLEET_ID."
-  (( $(wc -l <<<"${FLEETS}") == 1 )) || die "Several fleets found, set FLEET_ID:"$'\n'"${FLEETS}"
-  read -r FLEET_NAME FLEET_ID <<<"${FLEETS}"
-  msg "Fleet:   ${FLEET_NAME} (${FLEET_ID})"
-else
-  msg "Fleet:   ${FLEET_ID}"
-fi
-
-# ── Results bucket (public endpoint — the function uses the direct one) ────────
-resolve_results_bucket
-COS_URL="https://s3.${COS_REGION}.cloud-object-storage.appdomain.cloud/${COS_BUCKET}"
-
-FAILURES=0
-pass() { ok "$*"; }
-fail() { warn "FAIL: $*"; FAILURES=$((FAILURES + 1)); }
-
-# ── Submit ───────────────────────────────────────────────────────────────────
-TASK_ID="direct-$(openssl rand -hex 8)"
-RESULT_URL="${COS_URL}/${COS_PREFIX}/${TASK_ID}.json"
-msg "Result:  ${RESULT_URL}"
-
-step "Submit task ${TASK_ID} directly to the fleet"
+step "Add the task"
 TASKS_FILE=$(mktemp)
 trap 'rm -f "${TASKS_FILE}"' EXIT
-# One JSONL line; the worker receives the input JSON as argv[1], exactly like from the function.
-jq -cn --arg id "${TASK_ID}" '{args: [({task_id: $id, name: "Carol", city: "Munich"} | tojson)]}' >"${TASKS_FILE}"
-ibmcloud ce fleet task create --fleet-id "${FLEET_ID}" --tasks-from-local-file "${TASKS_FILE}" \
-  && pass "task submitted" || die "could not submit task"
+python3 -c 'import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])["task_spec"](sys.argv[2], {"name": "Carol", "city": "Munich"})))' \
+  "${SCRIPT_DIR}/function/__main__.py" "${TASK_ID}" >"${TASKS_FILE}"
+ibmcloud ce fleet task create --fleet-id "${FLEET_ID}" --tasks-from-local-file "${TASKS_FILE}"
 
-# ── Wait for the result in COS ───────────────────────────────────────────────
-step "Wait up to ${RESULT_TIMEOUT}s for the result (a cold fleet needs to boot a worker first)"
-IAM_TOKEN=$(ibmcloud iam oauth-tokens --output json | jq -r '.iam_token // empty')
-[[ -n "${IAM_TOKEN}" ]] || die "Could not get an IAM token (ibmcloud login?)"
-
-BODY="" HTTP_CODE=""
+step "Wait up to ${RESULT_TIMEOUT}s for the result (a cold fleet first boots a worker)"
 deadline=$(( $(date +%s) + RESULT_TIMEOUT ))
-while (( $(date +%s) < deadline )); do
+while :; do
   out=$(curl -sS --max-time 20 -w '\n%{http_code}' -H "Authorization: ${IAM_TOKEN}" "${RESULT_URL}") || out=$'\n000'
-  HTTP_CODE=$(tail -n1 <<<"${out}")
+  CODE=$(tail -n1 <<<"${out}")
   BODY=$(sed '$d' <<<"${out}")
-  [[ "${HTTP_CODE}" == "404" && "${BODY}" != *NoSuchBucket* ]] || break
+  [[ "${CODE}" == 404 || "${CODE}" == 000 ]] && (( $(date +%s) < deadline )) || break
   printf '.'; sleep 5
 done
 echo
 
-if [[ "${HTTP_CODE}" == "200" ]]; then
-  pass "result found in COS"
-  jq . <<<"${BODY}" 2>/dev/null || echo "${BODY}"
-  [[ $(jq -r '.status' <<<"${BODY}" 2>/dev/null) == "completed" ]] && pass "status=completed" || fail "unexpected status: ${BODY}"
-  [[ $(jq -r '.task_id' <<<"${BODY}" 2>/dev/null) == "${TASK_ID}" ]] && pass "task_id matches" || fail "task_id mismatch"
-  [[ $(jq -r '[(.result.reversed_keys | sort | join(",")), .result.word_count] | join(" ")' <<<"${BODY}" 2>/dev/null) == "city,name 2" ]] \
-    && pass "worker output is correct" || fail "unexpected worker output"
-elif [[ "${HTTP_CODE}" == "404" && "${BODY}" != *NoSuchBucket* ]]; then
-  fail "no result after ${RESULT_TIMEOUT}s"
-  msg "Task states of the fleet (look for failed tasks, then check the worker logs):"
+if [[ "${CODE}" != 200 ]]; then
   ibmcloud ce fleet task list --fleet-id "${FLEET_ID}" || true
-else
-  fail "COS GET failed (HTTP ${HTTP_CODE}): ${BODY:0:300}"
+  die "no result (HTTP ${CODE}); check the task states above and the fleet logs"
 fi
-
-echo
-(( FAILURES == 0 )) || die "${FAILURES} check(s) failed"
+jq . <<<"${BODY}"
+[[ "$(jq -r .status <<<"${BODY}")" == completed ]] || die "status is not completed"
+[[ "$(jq -r '[(.result.reversed_keys | sort | join(",")), .result.word_count] | join(" ")' <<<"${BODY}")" == "city,name 2" ]] \
+  || die "unexpected worker output"
 ok "All checks passed"

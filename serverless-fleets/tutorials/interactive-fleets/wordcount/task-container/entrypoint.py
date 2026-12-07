@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Fleet task worker — interactive-fleets sample.
+Fleet task — interactive-wordcount.
 
 Input : argv[1] = JSON object produced by the function; contains "task_id".
 Output: ${RESULTS_DIR}/${COS_PREFIX}/${task_id}.json  (RESULTS_DIR is the COS mount)

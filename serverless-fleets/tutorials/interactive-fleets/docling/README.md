@@ -47,20 +47,20 @@ Prerequisites:
 `interactive-docling-fn-access` gets **Writer** on the project (`add_tasks`) and
 **Content Reader** + **Object Writer** on the bucket.
 
-| Variable                              | Default                                             | Description                                        |
-| ------------------------------------- | --------------------------------------------------- | -------------------------------------------------- |
-| `NAME_PREFIX`                         | `interactive-docling`                               | Prefix of all resource names                       |
-| `COS_PREFIX`                          | `interactive-docling`                               | Folder in the bucket                               |
-| `COS_INSTANCE_NAME`                   | the only COS instance                               | COS instance of the bucket (IAM policy)            |
-| `DOCLING_IMAGE`                       | `quay.io/docling-project/docling-serve-cpu:v1.40.0` | Fleet image                                        |
-| `FLEET_WORKER_PROFILE`                | `mx3d-24x240`                                       | Worker profile (24 vCPU, 240 GB)                   |
-| `FLEET_CPU` / `FLEET_MEMORY`          | `12` / `120G`                                       | Per task; 2 tasks per worker                       |
-| `FLEET_GPU`                           |                                                     | e.g. `l40s`; replaces profile, CPU and memory      |
-| `FLEET_MIN_SCALE` / `FLEET_MAX_SCALE` | `0` / `4`                                           | Tasks in parallel; `0` costs nothing when idle     |
-| `FLEET_SCALE_DOWN_DELAY`              | `300`                                               | Idle seconds before workers are removed            |
-| `FN_RUNTIME`                          | `python-3.15`                                       | Function runtime                                   |
+| Variable                              | Default                                             | Description                                          |
+| ------------------------------------- | --------------------------------------------------- | ---------------------------------------------------- |
+| `NAME_PREFIX`                         | `interactive-docling`                               | Prefix of all resource names                         |
+| `COS_PREFIX`                          | `interactive-docling`                               | Folder in the bucket                                 |
+| `COS_INSTANCE_NAME`                   | the only COS instance                               | COS instance of the bucket (IAM policy)              |
+| `DOCLING_IMAGE`                       | `quay.io/docling-project/docling-serve-cpu:v1.40.0` | Fleet image                                          |
+| `FLEET_WORKER_PROFILE`                | `mx3d-24x240`                                       | Worker profile (24 vCPU, 240 GB)                     |
+| `FLEET_CPU` / `FLEET_MEMORY`          | `12` / `120G`                                       | Per task; 2 tasks per worker                         |
+| `FLEET_GPU`                           |                                                     | e.g. `l40s`; replaces profile, CPU and memory        |
+| `FLEET_MIN_SCALE` / `FLEET_MAX_SCALE` | `0` / `4`                                           | Tasks in parallel; `0` costs nothing when idle       |
+| `FLEET_SCALE_DOWN_DELAY`              | `300`                                               | Idle seconds before workers are removed              |
+| `FN_RUNTIME`                          | `python-3.15`                                       | Function runtime                                     |
 | `MAX_EXECUTION_TIME`                  | `120`                                               | Function time limit in seconds (Code Engine maximum) |
-| `SKIP_PROFILE`                        | `0`                                                 | `1`: leave the trusted profile alone               |
+| `SKIP_PROFILE`                        | `0`                                                 | `1`: leave the trusted profile alone                 |
 
 With a GPU, use the CUDA image:
 
