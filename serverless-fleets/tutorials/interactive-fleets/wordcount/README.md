@@ -1,12 +1,12 @@
 # interactive-wordcount
 
 A simple example of an HTTP API on IBM Code Engine Fleets: a fleet task counts the words
-and characters of a JSON object.
+and characters of a text.
 
 ```mermaid
 flowchart LR
     Caller -->|"POST /tasks<br/>GET /tasks/{task_id}"| Fn["Function<br/>function/__main__.py"]
-    Fn -->|"add_tasks<br/>args = [JSON input]"| Task["Fleet task<br/>task-container/entrypoint.py"]
+    Fn -->|"add_tasks<br/>args = [task_id, text]"| Task["Fleet task<br/>task-container/entrypoint.py"]
     Task -->|"COS mount:<br/>&lt;task_id&gt;.json"| COS[(COS bucket of<br/>fleet-output-store)]
     Fn -->|"read result"| COS
 ```
@@ -48,13 +48,13 @@ API_TOKEN=$(ibmcloud ce secret get --name interactive-wordcount-fn-auth --decode
 AUTH="Authorization: Bearer $API_TOKEN"
 
 curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -H 'Content-Type: application/json' \
-     -d '{"name": "Alice", "city": "Berlin"}'                # 200 with word_count 2, or 202 {"task_id"}
+     -d '{"text": "Hello fleet world"}'                      # 200 with word_count 3, or 202 {"task_id"}
 curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                 # waits again; repeat on 202
 ```
 
 | Request                | Does                                                                      |
 | ---------------------- | ------------------------------------------------------------------------- |
-| `POST /tasks`          | Passes the JSON object (max. 64 KiB) to a new fleet task and waits for it |
+| `POST /tasks`          | Passes `{"text": "…"}` (max. 64 KiB) to a new fleet task and waits for it |
 | `GET /tasks/{task_id}` | Waits for the result of a running task                                    |
 
 Both answer the same, and responses about a task carry `Content-Location: /tasks/{task_id}`:
@@ -63,7 +63,7 @@ Both answer the same, and responses about a task carry `Content-Location: /tasks
 | ---- | -------------------------------------------------------------------------------- |
 | 200  | `{"task_id", "status": "completed", "result", "finished_at", "processing_node"}` |
 | 202  | `{"task_id"}`: still running, or an unknown task id                              |
-| 400  | `{"error"}`: invalid request, or the task failed                                 |
+| 400  | `{"error"}`: invalid request                                                      |
 | 401  | Missing or wrong API token                                                       |
 | 404  | Unknown path                                                                     |
 | 405  | Wrong method                                                                     |
@@ -75,12 +75,11 @@ it has no worker left: the first request starts one, which takes a few minutes.
 
 ## How it works
 
-1. `POST /tasks` adds one fleet task with index `<task_id>` and the input plus `task_id`
-   as JSON in `argv[1]`.
-2. The task counts the words and writes `<COS_PREFIX>/<task_id>.json` to the COS mount:
-   `"status": "completed"` with `result`, or `"failed"` with `error`. If the task
-   crashes, nothing is written and the request stays at 202.
-3. The function reads that file; a partly written file counts as still running.
+1. `POST /tasks` adds one fleet task with index `<task_id>` and the arguments
+   `<task_id> <text>`.
+2. The task counts words and characters and writes `<COS_PREFIX>/<task_id>.json` to the
+   COS mount. If the task crashes, nothing is written and the request stays at 202.
+3. The function reads that file.
 
 The fleet also works without the function: add a task directly, and the task writes its
 result to the bucket as usual:
@@ -89,7 +88,7 @@ result to the bucket as usual:
 FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-wordcount") | .id')
 TASK_ID=$(uuidgen | tr A-Z a-z)
 
-jq -cn --arg id "$TASK_ID" '{idx: $id, args: [{name: "Carol", city: "Munich", task_id: $id} | tojson]}' > task.jsonl
+jq -cn --arg id "$TASK_ID" '{idx: $id, args: [$id, "Hello fleet world"]}' > task.jsonl
 ibmcloud ce fleet task create --fleet-id "$FLEET_ID" --tasks-from-local-file task.jsonl
 
 ibmcloud ce fleet task list --fleet-id "$FLEET_ID"     # task states; the index is the task_id

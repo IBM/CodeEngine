@@ -1,7 +1,7 @@
 """
 interactive-wordcount — Code Engine Function (Python standard library only).
 
-  POST /tasks             JSON object, passed to the fleet task
+  POST /tasks             {"text": "…"}, counted by a fleet task
   GET  /tasks/{task_id}
 
 Both answer the same: 200 with the task's result, or 202 {"task_id"} while it runs.
@@ -106,10 +106,10 @@ def _read_result(task_id: str) -> dict | None:
         return None  # still being written
 
 
-def _add_task(task_id: str, data: dict) -> None:
-    """One fleet task; the worker gets the input plus task_id as JSON in argv[1]."""
+def _add_task(task_id: str, text: str) -> None:
+    """One fleet task; the worker gets task_id and text as argv[1] and argv[2]."""
     url = f"{CE_API_BASE_URL}/v2/projects/{CE_PROJECT_ID}/fleets/{FLEET_ID}/add_tasks?version=2025-07-10"
-    task = {"idx": task_id, "args": [json.dumps({**data, "task_id": task_id})]}
+    task = {"idx": task_id, "args": [task_id, text]}
     spec = {"tasks_specification": {"json": [task]}}
     status, body = _http("POST", url, {**_auth(), "Content-Type": "application/json"},
                          json.dumps(spec).encode(), 20)
@@ -123,14 +123,14 @@ def _header(params: dict, name: str) -> str:
     return str(value[0] if isinstance(value, list) and value else value or "")
 
 
-def _input(params: dict) -> dict:
-    """The JSON body; Code Engine passes its fields as params and other bodies in __ce_body."""
-    data = {k: v for k, v in params.items() if not k.startswith("__ce_")}
-    if not data:
-        raise InputError("send a non-empty JSON object (Content-Type: application/json)")
-    if len(json.dumps(data)) > MAX_INPUT_BYTES:
-        raise InputError(f"input larger than {MAX_INPUT_BYTES} bytes")
-    return data
+def _text(params: dict) -> str:
+    """The field "text" of the JSON body; Code Engine passes JSON fields as params."""
+    text = params.get("text")
+    if not isinstance(text, str) or not text:
+        raise InputError('send a JSON object with a non-empty string "text"')
+    if len(text.encode()) > MAX_INPUT_BYTES:
+        raise InputError(f"text larger than {MAX_INPUT_BYTES} bytes")
+    return text
 
 
 def _response(status: int, body: dict, task_id: str = "") -> dict:
@@ -141,11 +141,9 @@ def _response(status: int, body: dict, task_id: str = "") -> dict:
 
 
 def _answer(task_id: str, result: dict | None) -> dict:
-    """200 with the result, 400 if the task failed, 202 while it runs."""
+    """200 with the result, 202 while the task runs."""
     if result is None:
         return _response(202, {"task_id": task_id}, task_id)
-    if result.get("status") != "completed":
-        return _response(400, {"error": f"task failed: {result.get('error')}", "task_id": task_id}, task_id)
     return _response(200, result, task_id)
 
 
@@ -157,9 +155,9 @@ def _wait(task_id: str, deadline: float) -> dict:
 
 
 def _post(params: dict, deadline: float) -> dict:
-    data = _input(params)
+    text = _text(params)
     task_id = str(uuid.uuid4())
-    _add_task(task_id, data)
+    _add_task(task_id, text)
     print(f"[fn] task {task_id} added", flush=True)
     return _wait(task_id, deadline)
 

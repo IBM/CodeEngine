@@ -128,6 +128,6 @@ cat <<EOF
   export FN_URL=${FN_URL}
   export API_TOKEN=\$(ibmcloud ce secret get --name ${AUTH_SECRET_NAME} --decode --output json | jq -r .data.API_TOKEN)
   curl -X POST "\$FN_URL/tasks" -H "Authorization: Bearer \$API_TOKEN" -H 'Content-Type: application/json' \\
-       -d '{"name": "Alice", "city": "Berlin"}'
+       -d '{"text": "Hello fleet world"}'
 
 EOF
