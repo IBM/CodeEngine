@@ -12,7 +12,7 @@ POST writes the PDF to COS and adds one fleet task. Both wait for the result as 
 the function's time limit allows. In COS (mounted at /data in the tasks):
 
   <COS_PREFIX>/input/<task_id>/<name>.pdf
-  <COS_PREFIX>/output/<task_id>/output.md, output.json, status
+  <COS_PREFIX>/output/<task_id>/output.md, output.json
 """
 
 import base64
@@ -49,14 +49,11 @@ TASK_ID_RE    = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f
 FORMATS       = {"md": ("output.md", "text/markdown; charset=utf-8"),
                  "json": ("output.json", "application/json")}
 
-# The fleet task: the docling CLI of the fleet image converts the PDF in $1 (input folder)
-# into $2 (output folder), renames the results to output.md / output.json and writes
-# "completed" or "failed" to status, last.
-TASK_SCRIPT = ('mkdir -p "$2" && cd "$2" || exit 1; '
-               'docling --to md --to json --image-export-mode placeholder --num-threads "${NUM_THREADS:-4}" '
-               '--output . "$1"/*.pdf; '
-               'for f in *.md *.json; do [ -f "$f" ] && mv "$f" "output.${f##*.}"; done; '
-               'if [ -s output.md ]; then echo completed; else echo failed; fi > status')
+# The fleet task: the docling CLI of the fleet image converts $1/$3.pdf into $2 and renames
+# the results to output.json and, last, output.md. A failed conversion writes nothing.
+TASK_SCRIPT = ('mkdir -p "$2" && docling --to md --to json --image-export-mode placeholder '
+               '--num-threads "${NUM_THREADS:-4}" --output "$2" "$1/$3.pdf" '
+               '&& mv "$2/$3.json" "$2/output.json" && mv "$2/$3.md" "$2/output.md"')
 
 # Status codes: 200, 202, 400, 401, 404, 405 and 502. Code Engine itself answers 409,
 # 413, 414, 416, 422, 424, 429, 431, 500, 502, 503, 507 and 299; only 502 is shared,
@@ -137,10 +134,10 @@ def _cos_put(key: str, data: bytes) -> None:
     _check(status, body, f"COS PUT {key}")
 
 
-def _add_task(task_id: str) -> None:
+def _add_task(task_id: str, name: str) -> None:
     url = f"{CE_API_BASE_URL}/v2/projects/{CE_PROJECT_ID}/fleets/{FLEET_ID}/add_tasks?version=2025-07-10"
     task = {"idx": task_id, "cmds": ["sh", "-c"],
-            "args": [TASK_SCRIPT, "sh", f"/data/input/{task_id}", f"/data/output/{task_id}"]}
+            "args": [TASK_SCRIPT, "sh", f"/data/input/{task_id}", f"/data/output/{task_id}", name]}
     spec = {"tasks_specification": {"json": [task]}}
     status, body = _http("POST", url, {**_auth(), "Content-Type": "application/json"},
                          json.dumps(spec).encode(), 20)
@@ -163,7 +160,7 @@ def _format(params: dict) -> str:
 
 
 def _uploaded_pdf(params: dict) -> tuple[str, bytes]:
-    """(file name, PDF) from the multipart field "file". Code Engine passes the body in
+    """(file name without .pdf, PDF) from the multipart field "file". Code Engine passes the body in
     __ce_body, base64 encoded for binary content."""
     content_type = _header(params, "content-type")
     if not content_type.lower().startswith("multipart/form-data"):
@@ -182,7 +179,7 @@ def _uploaded_pdf(params: dict) -> tuple[str, bytes]:
                 raise InputError("field 'file' is no PDF")
             stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(part.get_filename() or ""))
             stem = re.sub(r"\.pdf$", "", stem, flags=re.IGNORECASE).strip("._")[:100] or "document"
-            return f"{stem}.pdf", pdf
+            return stem, pdf
     raise InputError("multipart/form-data field 'file' is missing")
 
 
@@ -200,16 +197,11 @@ def _error(status: int, message: str, task_id: str = "") -> dict:
 
 
 def _result(task_id: str, fmt: str) -> dict | None:
-    """200 with the document, 400 if the conversion failed, None while it runs."""
-    status = _cos_get(f"output/{task_id}/status")
-    if status is None:
-        return None
-    if status.strip() != b"completed":
-        return _error(400, "conversion failed; see the fleet logs", task_id)
+    """200 with the document, None while it is not there."""
     filename, content_type = FORMATS[fmt]
     document = _cos_get(f"output/{task_id}/{filename}")
     if document is None:
-        raise UpstreamError(f"output/{task_id}/{filename} missing although the task completed")
+        return None
     return _response(200, document.decode("utf-8"), task_id, content_type)
 
 
@@ -225,9 +217,9 @@ def _wait(task_id: str, fmt: str, deadline: float) -> dict:
 def _post(params: dict, fmt: str, deadline: float) -> dict:
     name, pdf = _uploaded_pdf(params)
     task_id = str(uuid.uuid4())
-    _cos_put(f"input/{task_id}/{name}", pdf)
-    _add_task(task_id)
-    print(f"[fn] task {task_id}: {name}, {len(pdf)} bytes", flush=True)
+    _cos_put(f"input/{task_id}/{name}.pdf", pdf)
+    _add_task(task_id, name)
+    print(f"[fn] task {task_id}: {name}.pdf, {len(pdf)} bytes", flush=True)
     return _wait(task_id, fmt, deadline)
 
 

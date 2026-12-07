@@ -74,7 +74,7 @@ Both answer the same, and responses about a task carry `Content-Location: /tasks
 | ---- | ------------------------------------------------------------------------------------------------------- |
 | 200  | Markdown or [DoclingDocument](https://docling-project.github.io/docling/concepts/docling_document/) JSON |
 | 202  | `{"task_id"}`: still converting                                                                         |
-| 400  | `{"error"}`: invalid request, or the conversion failed                |
+| 400  | `{"error"}`: invalid request                                          |
 | 401  | Missing or wrong API token                                                                              |
 | 404  | Unknown task or path                                                                                    |
 | 405  | Wrong method                                                                                            |
@@ -93,15 +93,16 @@ Note: PDFs and results can be at most 5 MB.
 <bucket>/interactive-docling/          = /data in the task
 ├── input/<task_id>/<name>.pdf         ← function
 └── output/<task_id>/
-    ├── output.md, output.json         ← docling
-    └── status                         ← task, last: completed | failed
+    └── output.md, output.json         ← docling
 ```
 
 1. `POST /tasks` writes the PDF to `input/<task_id>/` and adds one fleet task with index
    `<task_id>`. The task runs `TASK_SCRIPT` from the function: `docling` converts the PDF
-   into `output/<task_id>/`, then `status` says whether `output.md` was written.
-2. `status` means finished. Without it, `input/<task_id>/` tells a running task (202)
-   from an unknown one (404).
+   into `output/<task_id>/` and renames the results to `output.json` and, last,
+   `output.md`.
+2. The function returns the result once it is there. Without it, `input/<task_id>/`
+   tells a running task (202) from an unknown one (404). A failed conversion writes
+   nothing and stays at 202; see the task state and the fleet logs.
 
 The fleet also works without the function: put a PDF into the bucket and add a task that
 runs `docling` on it 
