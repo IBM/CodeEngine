@@ -8,8 +8,8 @@ Both answer the same: 200 with the Markdown (default) or DoclingDocument JSON, o
 {"task_id"} while the conversion runs. Responses about a task carry the header
 Content-Location: /tasks/{task_id}.
 
-POST writes the PDF to COS, adds one fleet task and waits for the result as long as the
-function's time limit allows. GET looks once. Everything lives in COS under
+POST writes the PDF to COS and adds one fleet task. Both wait for the result as long as
+the function's time limit allows. Everything lives in COS under
 <COS_PREFIX>/tasks/<task_id>/, which the tasks see as /tasks/<task_id>/.
 """
 
@@ -199,12 +199,8 @@ def _result(task_id: str, fmt: str) -> dict | None:
     return _response(200, document.decode("utf-8"), task_id, content_type)
 
 
-def _post(params: dict, fmt: str, deadline: float) -> dict:
-    pdf = _uploaded_pdf(params)
-    task_id = str(uuid.uuid4())
-    _cos_put(f"{task_id}/input.pdf", pdf)
-    _add_task(task_id)
-    print(f"[fn] task {task_id}: {len(pdf)} bytes", flush=True)
+def _wait(task_id: str, fmt: str, deadline: float) -> dict:
+    """The result, or 202 if it is not there before the deadline."""
     while (result := _result(task_id, fmt)) is None:
         if time.monotonic() + POLL_INTERVAL >= deadline:
             return _response(202, {"task_id": task_id}, task_id)
@@ -212,14 +208,21 @@ def _post(params: dict, fmt: str, deadline: float) -> dict:
     return result
 
 
-def _get(task_id: str, fmt: str) -> dict:
+def _post(params: dict, fmt: str, deadline: float) -> dict:
+    pdf = _uploaded_pdf(params)
+    task_id = str(uuid.uuid4())
+    _cos_put(f"{task_id}/input.pdf", pdf)
+    _add_task(task_id)
+    print(f"[fn] task {task_id}: {len(pdf)} bytes", flush=True)
+    return _wait(task_id, fmt, deadline)
+
+
+def _get(task_id: str, fmt: str, deadline: float) -> dict:
     if not TASK_ID_RE.match(task_id):
         raise InputError("invalid task id")
-    if (result := _result(task_id, fmt)) is not None:
-        return result
     if _cos_get(f"{task_id}/input.pdf", "HEAD") is None:
         return _error(404, f"unknown task {task_id}")
-    return _response(202, {"task_id": task_id}, task_id)
+    return _wait(task_id, fmt, deadline)
 
 
 def main(params: dict) -> dict:
@@ -239,9 +242,10 @@ def main(params: dict) -> dict:
         return _error(405, "use POST /tasks or GET /tasks/{task_id}")
     try:
         fmt = _format(params)
+        deadline = started + MAX_EXECUTION_TIME - WAIT_MARGIN
         if method == "POST":
-            return _post(params, fmt, started + MAX_EXECUTION_TIME - WAIT_MARGIN)
-        return _get(parts[1], fmt)
+            return _post(params, fmt, deadline)
+        return _get(parts[1], fmt, deadline)
     except InputError as exc:
         return _error(400, str(exc))
     except UpstreamError as exc:

@@ -77,7 +77,7 @@ curl "$FN_URL/tasks/<task_id>?format=json" -H "Authorization: Bearer $API_TOKEN"
 | Request                                  | Does                                                                    |
 | ---------------------------------------- | ----------------------------------------------------------------------- |
 | `POST /tasks[?format=md\|json]`          | Takes the PDF from the multipart field `file`, starts the conversion and waits for it |
-| `GET /tasks/{task_id}[?format=md\|json]` | Looks once whether the result is there                                  |
+| `GET /tasks/{task_id}[?format=md\|json]` | Waits for the result of a running task                                  |
 
 Both answer the same, and responses about a task carry `Content-Location: /tasks/{task_id}`:
 
@@ -91,10 +91,10 @@ Both answer the same, and responses about a task carry `Content-Location: /tasks
 | 405  | Wrong method                                                                               |
 | 502  | IAM, Code Engine API or COS failed, or the function is misconfigured                       |
 
-The server sets the wait: `POST` polls COS every 2 s until 15 s before the function's
-time limit (105 s). With a warm fleet a short PDF comes back with 200. After a pause
-(`FLEET_MIN_SCALE=0`) the fleet first boots a worker and pulls the 2.3 GB image, which
-takes minutes, so `POST` answers 202.
+The server sets the wait: `POST` and `GET` poll COS every 2 s until 15 s before the
+function's time limit (105 s), then answer 202. With a warm fleet a short PDF comes back
+with 200. After a pause (`FLEET_MIN_SCALE=0`) the fleet first boots a worker and pulls
+the 2.3 GB image, which takes minutes, so it takes a few `GET`s.
 
 Code Engine itself answers 413 (request over 5 MB), 416 (response over 5 MB, e.g.
 `format=json` of a long document), 299 (time limit) and other codes for platform errors;
@@ -132,7 +132,7 @@ PDF=../../../data/input/docling/pdfs/2206.01062.pdf
 AUTH="Authorization: Bearer $API_TOKEN"
 
 curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -F file=@$PDF       # 200 Markdown, or 202 on a cold fleet
-curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                     # repeat until 200
+curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                     # waits; repeat on 202
 curl -s "$FN_URL/tasks/<task_id>?format=json" -H "$AUTH" | jq .schema_name   # "DoclingDocument"
 
 curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -F file=@README.md  # 400: no PDF
