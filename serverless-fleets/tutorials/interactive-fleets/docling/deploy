@@ -67,7 +67,7 @@ else
   fi
   ibmcloud ce fleet create --name "${FLEET_NAME}" --image "${DOCLING_IMAGE}" \
     --tasks-state-store "${TASKS_STATE_STORE}" --subnetpool-name "${SUBNETPOOL}" \
-    --mount-data-store "/tasks=${OUTPUT_STORE}:/${COS_PREFIX}/tasks" \
+    --mount-data-store "/data=${OUTPUT_STORE}:/${COS_PREFIX}" \
     --env "NUM_THREADS=${FLEET_CPU}" "${RESOURCES[@]}" \
     --scale-min "${FLEET_MIN_SCALE}" --scale-max "${FLEET_MAX_SCALE}" --scale-down-delay "${FLEET_SCALE_DOWN_DELAY}"
   FLEET_ID=$(fleet_id)

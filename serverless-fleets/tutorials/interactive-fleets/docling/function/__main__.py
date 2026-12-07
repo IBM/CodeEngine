@@ -9,8 +9,10 @@ Both answer the same: 200 with the Markdown (default) or DoclingDocument JSON, o
 Content-Location: /tasks/{task_id}.
 
 POST writes the PDF to COS and adds one fleet task. Both wait for the result as long as
-the function's time limit allows. Everything lives in COS under
-<COS_PREFIX>/tasks/<task_id>/, which the tasks see as /tasks/<task_id>/.
+the function's time limit allows. In COS (mounted at /data in the tasks):
+
+  <COS_PREFIX>/input/<task_id>/<name>.pdf
+  <COS_PREFIX>/output/<task_id>/output.md, output.json, docling.log, status
 """
 
 import base64
@@ -44,15 +46,17 @@ REQUIRED_CONFIG      = ("CE_API_BASE_URL", "CE_PROJECT_ID", "FLEET_ID", "TRUSTED
 WAIT_MARGIN   = 15  # seconds of the time limit kept for returning the result
 POLL_INTERVAL = 2
 TASK_ID_RE    = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-FORMATS       = {"md": ("input.md", "text/markdown; charset=utf-8"),
-                 "json": ("input.json", "application/json")}
+FORMATS       = {"md": ("output.md", "text/markdown; charset=utf-8"),
+                 "json": ("output.json", "application/json")}
 
-# The fleet task: the docling CLI of the fleet image converts /tasks/<task_id>/input.pdf
-# next to it and writes "completed" or "failed" to status, last.
-TASK_SCRIPT = ('cd "$1" || exit 1; '
+# The fleet task: the docling CLI of the fleet image converts the PDF in $1 (input folder)
+# into $2 (output folder), renames the results to output.md / output.json and writes
+# "completed" or "failed" to status, last.
+TASK_SCRIPT = ('mkdir -p "$2" && cd "$2" || exit 1; '
                'docling --to md --to json --image-export-mode placeholder --num-threads "${NUM_THREADS:-4}" '
-               '--output . input.pdf > docling.log 2>&1; '
-               'if [ -s input.md ]; then echo completed; else echo failed; fi > status')
+               '--output . "$1"/*.pdf > docling.log 2>&1; '
+               'for f in *.md *.json; do [ -f "$f" ] && mv "$f" "output.${f##*.}"; done; '
+               'if [ -s output.md ]; then echo completed; else echo failed; fi > status')
 
 # Status codes: 200, 202, 400, 401, 404, 405 and 502. Code Engine itself answers 409,
 # 413, 414, 416, 422, 424, 429, 431, 500, 502, 503, 507 and 299; only 502 is shared,
@@ -108,16 +112,24 @@ def _auth() -> dict:
 
 
 def _cos_url(key: str) -> str:
-    return f"{COS_ENDPOINT}/{COS_BUCKET}/{urllib.parse.quote(f'{COS_PREFIX}/tasks/{key}')}"
+    return f"{COS_ENDPOINT}/{COS_BUCKET}/{urllib.parse.quote(f'{COS_PREFIX}/{key}')}"
 
 
-def _cos_get(key: str, method: str = "GET") -> bytes | None:
-    """The object below <COS_PREFIX>/tasks/, None if it does not exist."""
-    status, body = _http(method, _cos_url(key), _auth())
+def _cos_get(key: str) -> bytes | None:
+    """The object below <COS_PREFIX>/, None if it does not exist."""
+    status, body = _http("GET", _cos_url(key), _auth())
     if status == 404 and b"NoSuchBucket" not in body:
         return None
-    _check(status, body, f"COS {method} {key}")
+    _check(status, body, f"COS GET {key}")
     return body
+
+
+def _cos_exists(folder: str) -> bool:
+    """Whether any object lies below <COS_PREFIX>/<folder>/."""
+    query = urllib.parse.urlencode({"list-type": "2", "max-keys": "1", "prefix": f"{COS_PREFIX}/{folder}/"})
+    status, body = _http("GET", f"{COS_ENDPOINT}/{COS_BUCKET}?{query}", _auth())
+    _check(status, body, f"COS list {folder}")
+    return b"<Key>" in body
 
 
 def _cos_put(key: str, data: bytes) -> None:
@@ -127,7 +139,8 @@ def _cos_put(key: str, data: bytes) -> None:
 
 def _add_task(task_id: str) -> None:
     url = f"{CE_API_BASE_URL}/v2/projects/{CE_PROJECT_ID}/fleets/{FLEET_ID}/add_tasks?version=2025-07-10"
-    task = {"idx": task_id, "cmds": ["sh", "-c"], "args": [TASK_SCRIPT, "sh", f"/tasks/{task_id}"]}
+    task = {"idx": task_id, "cmds": ["sh", "-c"],
+            "args": [TASK_SCRIPT, "sh", f"/data/input/{task_id}", f"/data/output/{task_id}"]}
     spec = {"tasks_specification": {"json": [task]}}
     status, body = _http("POST", url, {**_auth(), "Content-Type": "application/json"},
                          json.dumps(spec).encode(), 20)
@@ -149,9 +162,9 @@ def _format(params: dict) -> str:
     return value
 
 
-def _uploaded_pdf(params: dict) -> bytes:
-    """The PDF in the multipart field "file". Code Engine passes the body in __ce_body,
-    base64 encoded for binary content."""
+def _uploaded_pdf(params: dict) -> tuple[str, bytes]:
+    """(file name, PDF) from the multipart field "file". Code Engine passes the body in
+    __ce_body, base64 encoded for binary content."""
     content_type = _header(params, "content-type")
     if not content_type.lower().startswith("multipart/form-data"):
         raise InputError("send the PDF as multipart/form-data field 'file': curl -F file=@document.pdf")
@@ -167,7 +180,9 @@ def _uploaded_pdf(params: dict) -> bytes:
             pdf = part.get_payload(decode=True) or b""
             if not pdf.startswith(b"%PDF-"):
                 raise InputError("field 'file' is no PDF")
-            return pdf
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(part.get_filename() or ""))
+            stem = re.sub(r"\.pdf$", "", stem, flags=re.IGNORECASE).strip("._")[:100] or "document"
+            return f"{stem}.pdf", pdf
     raise InputError("multipart/form-data field 'file' is missing")
 
 
@@ -186,16 +201,16 @@ def _error(status: int, message: str, task_id: str = "") -> dict:
 
 def _result(task_id: str, fmt: str) -> dict | None:
     """200 with the document, 400 if the conversion failed, None while it runs."""
-    status = _cos_get(f"{task_id}/status")
+    status = _cos_get(f"output/{task_id}/status")
     if status is None:
         return None
     if status.strip() != b"completed":
-        log = (_cos_get(f"{task_id}/docling.log") or b"")[-500:].decode("utf-8", "replace")
+        log = (_cos_get(f"output/{task_id}/docling.log") or b"")[-500:].decode("utf-8", "replace")
         return _error(400, f"conversion failed: {log.strip()}", task_id)
     filename, content_type = FORMATS[fmt]
-    document = _cos_get(f"{task_id}/{filename}")
+    document = _cos_get(f"output/{task_id}/{filename}")
     if document is None:
-        raise UpstreamError(f"{task_id}/{filename} missing although the task completed")
+        raise UpstreamError(f"output/{task_id}/{filename} missing although the task completed")
     return _response(200, document.decode("utf-8"), task_id, content_type)
 
 
@@ -209,18 +224,18 @@ def _wait(task_id: str, fmt: str, deadline: float) -> dict:
 
 
 def _post(params: dict, fmt: str, deadline: float) -> dict:
-    pdf = _uploaded_pdf(params)
+    name, pdf = _uploaded_pdf(params)
     task_id = str(uuid.uuid4())
-    _cos_put(f"{task_id}/input.pdf", pdf)
+    _cos_put(f"input/{task_id}/{name}", pdf)
     _add_task(task_id)
-    print(f"[fn] task {task_id}: {len(pdf)} bytes", flush=True)
+    print(f"[fn] task {task_id}: {name}, {len(pdf)} bytes", flush=True)
     return _wait(task_id, fmt, deadline)
 
 
 def _get(task_id: str, fmt: str, deadline: float) -> dict:
     if not TASK_ID_RE.match(task_id):
         raise InputError("invalid task id")
-    if _cos_get(f"{task_id}/input.pdf", "HEAD") is None:
+    if not _cos_exists(f"input/{task_id}"):
         return _error(404, f"unknown task {task_id}")
     return _wait(task_id, fmt, deadline)
 

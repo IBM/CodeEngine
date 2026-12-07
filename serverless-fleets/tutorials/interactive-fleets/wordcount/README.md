@@ -82,12 +82,19 @@ it has no worker left: the first request starts one, which takes a few minutes.
    crashes, nothing is written and the request stays at 202.
 3. The function reads that file; a partly written file counts as still running.
 
-To see what the fleet does:
+The fleet also works without the function: add a task directly, and the task writes its
+result to the bucket as usual:
 
 ```bash
 FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-wordcount") | .id')
+TASK_ID=$(uuidgen | tr A-Z a-z)
+
+jq -cn --arg id "$TASK_ID" '{idx: $id, args: [{name: "Carol", city: "Munich", task_id: $id} | tojson]}' > task.jsonl
+ibmcloud ce fleet task create --fleet-id "$FLEET_ID" --tasks-from-local-file task.jsonl
+
 ibmcloud ce fleet task list --fleet-id "$FLEET_ID"     # task states; the index is the task_id
 ibmcloud ce fleet worker list --fleet-id "$FLEET_ID"   # workers; empty while the fleet is idle
+curl "$FN_URL/tasks/$TASK_ID" -H "$AUTH"                # the result, read by the function like any other
 ```
 
 ## Security and retention

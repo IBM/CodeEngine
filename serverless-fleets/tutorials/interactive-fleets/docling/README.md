@@ -7,9 +7,9 @@ official `docling-serve-cpu` image on one PDF.
 ```mermaid
 flowchart LR
     Caller -->|"POST /tasks<br/>GET /tasks/{task_id}"| Fn["Function<br/>function/__main__.py"]
-    Fn -->|"write input.pdf,<br/>read results"| COS[(COS bucket of<br/>fleet-output-store)]
+    Fn -->|"write input/,<br/>read output/"| COS[(COS bucket of<br/>fleet-output-store)]
     Fn -->|"add_tasks"| Task["Fleet task<br/>docling CLI"]
-    Task <-->|"mounted at /tasks"| COS
+    Task <-->|"mounted at /data"| COS
 ```
 
 ## Deployment
@@ -90,26 +90,40 @@ Note: PDFs and results can be at most 5 MB.
 ## How it works
 
 ```
-<bucket>/interactive-docling/tasks/<task_id>/     = /tasks/<task_id>/ in the task
-├── input.pdf      ← function
-├── input.md       ← docling
-├── input.json     ← docling
-├── docling.log    ← docling
-└── status         ← task, last: completed | failed
+<bucket>/interactive-docling/          = /data in the task
+├── input/<task_id>/<name>.pdf         ← function
+└── output/<task_id>/
+    ├── output.md, output.json         ← docling
+    ├── docling.log                    ← docling
+    └── status                         ← task, last: completed | failed
 ```
 
-1. `POST /tasks` writes `input.pdf` and adds one fleet task with index `<task_id>`. The
-   task runs `TASK_SCRIPT` from the function: `docling` converts `input.pdf`, then
-   `status` says whether `input.md` was written.
-2. `status` means finished. Without it, `input.pdf` tells a running task (202) from an
-   unknown one (404).
+1. `POST /tasks` writes the PDF to `input/<task_id>/` and adds one fleet task with index
+   `<task_id>`. The task runs `TASK_SCRIPT` from the function: `docling` converts the PDF
+   into `output/<task_id>/`, then `status` says whether `output.md` was written.
+2. `status` means finished. Without it, `input/<task_id>/` tells a running task (202)
+   from an unknown one (404).
 
-To see what the fleet does:
+The fleet also works without the function: put a PDF into the bucket and add a task that
+runs `docling` on it 
 
 ```bash
 FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-docling") | .id')
+PDS=$(ibmcloud ce pds get --name fleet-output-store --output json)
+COS_URL="https://s3.$(jq -r .data.bucket_location <<<"$PDS").cloud-object-storage.appdomain.cloud/$(jq -r .data.bucket_name <<<"$PDS")"
+IAM_TOKEN=$(ibmcloud iam oauth-tokens --output json | jq -r .iam_token)
+TASK_ID=$(uuidgen | tr A-Z a-z)
+
+NAME=$(basename "$PDF" .pdf)
+
+curl -X PUT "$COS_URL/interactive-docling/input/$TASK_ID/$NAME.pdf" -H "Authorization: $IAM_TOKEN" --data-binary @$PDF
+jq -cn --arg id "$TASK_ID" --arg name "$NAME" \
+   '{idx: $id, cmds: ["docling"], args: ["--to", "md", "--output", "/data/output/\($id)", "/data/input/\($id)/\($name).pdf"]}' > task.jsonl
+ibmcloud ce fleet task create --fleet-id "$FLEET_ID" --tasks-from-local-file task.jsonl
+
 ibmcloud ce fleet task list --fleet-id "$FLEET_ID"     # task states; the index is the task_id
 ibmcloud ce fleet worker list --fleet-id "$FLEET_ID"   # workers; empty while the fleet is idle
+curl "$COS_URL/interactive-docling/output/$TASK_ID/$NAME.md" -H "Authorization: $IAM_TOKEN"   # once the task completed
 ```
 
 ## Security and retention
