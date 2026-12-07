@@ -74,7 +74,7 @@ Both answer the same, and responses about a task carry `Content-Location: /tasks
 | ---- | ------------------------------------------------------------------------------------------------------- |
 | 200  | Markdown or [DoclingDocument](https://docling-project.github.io/docling/concepts/docling_document/) JSON |
 | 202  | `{"task_id"}`: still converting                                                                         |
-| 400  | `{"error"}`: invalid request, or the conversion failed (with the end of the docling log)                |
+| 400  | `{"error"}`: invalid request, or the conversion failed                |
 | 401  | Missing or wrong API token                                                                              |
 | 404  | Unknown task or path                                                                                    |
 | 405  | Wrong method                                                                                            |
@@ -94,7 +94,6 @@ Note: PDFs and results can be at most 5 MB.
 ├── input/<task_id>/<name>.pdf         ← function
 └── output/<task_id>/
     ├── output.md, output.json         ← docling
-    ├── docling.log                    ← docling
     └── status                         ← task, last: completed | failed
 ```
 

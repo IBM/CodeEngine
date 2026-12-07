@@ -12,7 +12,7 @@ POST writes the PDF to COS and adds one fleet task. Both wait for the result as 
 the function's time limit allows. In COS (mounted at /data in the tasks):
 
   <COS_PREFIX>/input/<task_id>/<name>.pdf
-  <COS_PREFIX>/output/<task_id>/output.md, output.json, docling.log, status
+  <COS_PREFIX>/output/<task_id>/output.md, output.json, status
 """
 
 import base64
@@ -54,7 +54,7 @@ FORMATS       = {"md": ("output.md", "text/markdown; charset=utf-8"),
 # "completed" or "failed" to status, last.
 TASK_SCRIPT = ('mkdir -p "$2" && cd "$2" || exit 1; '
                'docling --to md --to json --image-export-mode placeholder --num-threads "${NUM_THREADS:-4}" '
-               '--output . "$1"/*.pdf > docling.log 2>&1; '
+               '--output . "$1"/*.pdf; '
                'for f in *.md *.json; do [ -f "$f" ] && mv "$f" "output.${f##*.}"; done; '
                'if [ -s output.md ]; then echo completed; else echo failed; fi > status')
 
@@ -205,8 +205,7 @@ def _result(task_id: str, fmt: str) -> dict | None:
     if status is None:
         return None
     if status.strip() != b"completed":
-        log = (_cos_get(f"output/{task_id}/docling.log") or b"")[-500:].decode("utf-8", "replace")
-        return _error(400, f"conversion failed: {log.strip()}", task_id)
+        return _error(400, "conversion failed; see the fleet logs", task_id)
     filename, content_type = FORMATS[fmt]
     document = _cos_get(f"output/{task_id}/{filename}")
     if document is None:
