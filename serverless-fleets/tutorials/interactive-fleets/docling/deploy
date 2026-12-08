@@ -121,10 +121,4 @@ FN_URL=$(ibmcloud ce fn get --name "${FN_NAME}" --output json | jq -r .endpoint)
 
 echo
 ok "Deployed — fleet ${FLEET_NAME} (${FLEET_ID}), function ${FN_URL}"
-cat <<EOF
-
-  export FN_URL=${FN_URL}
-  export API_TOKEN=\$(ibmcloud ce secret get --name ${AUTH_SECRET_NAME} --decode --output json | jq -r .data.API_TOKEN)
-  curl -X POST "\$FN_URL/tasks" -H "Authorization: Bearer \$API_TOKEN" -F file=@document.pdf
-
-EOF
+echo "Example commands: README.md, section \"API\""

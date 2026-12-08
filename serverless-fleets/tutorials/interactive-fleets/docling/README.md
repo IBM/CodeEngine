@@ -53,11 +53,12 @@ Run in this folder:
 ```bash
 FN_URL=$(ibmcloud ce fn get --name interactive-docling-fn --output json | jq -r .endpoint)
 API_TOKEN=$(ibmcloud ce secret get --name interactive-docling-fn-auth --decode --output json | jq -r .data.API_TOKEN)
-AUTH="Authorization: Bearer $API_TOKEN"
 PDF=../../../data/input/docling/pdfs/2206.01062.pdf
 
-curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -F file=@$PDF      # 200 with the Markdown, or 202 {"task_id"}
-curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                    # waits again; repeat on 202
+# 200 with the Markdown, or 202 {"task_id"}
+curl -i -X POST "$FN_URL/tasks" -H "Authorization: Bearer $API_TOKEN" -F file=@$PDF
+# waits again; repeat on 202
+curl -i "$FN_URL/tasks/<task_id>" -H "Authorization: Bearer $API_TOKEN"
 ```
 
 | Request                                  | Does                                                                                  |
@@ -66,7 +67,7 @@ curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                    # waits again; r
 | `GET /tasks/{task_id}[?format=md\|json]` | Waits for the result of a running task                                                |
 
 `?format=json` returns the DoclingDocument instead of the Markdown, e.g.
-`curl "$FN_URL/tasks/<task_id>?format=json" -H "$AUTH"`.
+`curl "$FN_URL/tasks/<task_id>?format=json" -H "Authorization: Bearer $API_TOKEN"`.
 
 Both answer the same, and responses about a task carry `Content-Location: /tasks/{task_id}`:
 
@@ -105,25 +106,20 @@ Note: PDFs and results can be at most 5 MB.
    nothing and stays at 202; see the task state and the fleet logs.
 
 The fleet also works without the function: put a PDF into the bucket and add a task that
-runs `docling` on it 
+runs `docling` on it. This needs the `cloud-object-storage` CLI plugin.
 
 ```bash
+PDF=../../../data/input/docling/pdfs/2206.01062.pdf
 FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-docling") | .id')
-PDS=$(ibmcloud ce pds get --name fleet-output-store --output json)
-COS_URL="https://s3.$(jq -r .data.bucket_location <<<"$PDS").cloud-object-storage.appdomain.cloud/$(jq -r .data.bucket_name <<<"$PDS")"
-IAM_TOKEN=$(ibmcloud iam oauth-tokens --output json | jq -r .iam_token)
-TASK_ID=$(uuidgen | tr A-Z a-z)
+BUCKET=$(ibmcloud ce pds get --name fleet-output-store --output json | jq -r .data.bucket_name)
 
-NAME=$(basename "$PDF" .pdf)
-
-curl -X PUT "$COS_URL/interactive-docling/input/$TASK_ID/$NAME.pdf" -H "Authorization: $IAM_TOKEN" --data-binary @$PDF
-jq -cn --arg id "$TASK_ID" --arg name "$NAME" \
-   '{idx: $id, cmds: ["docling"], args: ["--to", "md", "--output", "/data/output/\($id)", "/data/input/\($id)/\($name).pdf"]}' > task.jsonl
+ibmcloud cos upload --bucket "$BUCKET" --key interactive-docling/input/manual-1/doc.pdf --file "$PDF"
+echo '{"idx": "manual-1", "cmds": ["docling"], "args": ["--output", "/data/output/manual-1", "/data/input/manual-1/doc.pdf"]}' > task.jsonl
 ibmcloud ce fleet task create --fleet-id "$FLEET_ID" --tasks-from-local-file task.jsonl
 
-ibmcloud ce fleet task list --fleet-id "$FLEET_ID"     # task states; the index is the task_id
-ibmcloud ce fleet worker list --fleet-id "$FLEET_ID"   # workers; empty while the fleet is idle
-curl "$COS_URL/interactive-docling/output/$TASK_ID/$NAME.md" -H "Authorization: $IAM_TOKEN"   # once the task completed
+# wait until the task succeeded
+ibmcloud ce fleet task list --fleet-id "$FLEET_ID"
+ibmcloud cos object-get --bucket "$BUCKET" --key interactive-docling/output/manual-1/doc.md doc.md
 ```
 
 ## Security and retention
@@ -139,6 +135,8 @@ curl "$COS_URL/interactive-docling/output/$TASK_ID/$NAME.md" -H "Authorization: 
 `clean` deletes everything `deploy` created (function, API token secret, fleet and trusted profile); the bucket content stays.
 
 ```bash
-./clean      # asks before every step
-./clean -y   # no questions
+# asks before every step
+./clean
+# no questions
+./clean -y
 ```

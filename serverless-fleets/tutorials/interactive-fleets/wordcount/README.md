@@ -45,11 +45,12 @@ existing fleet.
 ```bash
 FN_URL=$(ibmcloud ce fn get --name interactive-wordcount-fn --output json | jq -r .endpoint)
 API_TOKEN=$(ibmcloud ce secret get --name interactive-wordcount-fn-auth --decode --output json | jq -r .data.API_TOKEN)
-AUTH="Authorization: Bearer $API_TOKEN"
 
-curl -i -X POST "$FN_URL/tasks" -H "$AUTH" -H 'Content-Type: application/json' \
-     -d '{"text": "Hello fleet world"}'                      # 200 with word_count 3, or 202 {"task_id"}
-curl -i "$FN_URL/tasks/<task_id>" -H "$AUTH"                 # waits again; repeat on 202
+# 200 with word_count 3, or 202 {"task_id"}
+curl -i -X POST "$FN_URL/tasks" -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"text": "Hello fleet world"}'
+# waits again; repeat on 202
+curl -i "$FN_URL/tasks/<task_id>" -H "Authorization: Bearer $API_TOKEN"
 ```
 
 | Request                | Does                                                                      |
@@ -81,19 +82,19 @@ it has no worker left: the first request starts one, which takes a few minutes.
    COS mount. If the task crashes, nothing is written and the request stays at 202.
 3. The function reads that file.
 
-The fleet also works without the function: add a task directly, and the task writes its
-result to the bucket as usual:
+The fleet also works without the function: add a task directly, and it writes its result
+to the bucket as usual. Reading the result needs the `cloud-object-storage` CLI plugin:
 
 ```bash
 FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-wordcount") | .id')
-TASK_ID=$(uuidgen | tr A-Z a-z)
+BUCKET=$(ibmcloud ce pds get --name fleet-output-store --output json | jq -r .data.bucket_name)
 
-jq -cn --arg id "$TASK_ID" '{idx: $id, args: ["Hello fleet world"]}' > task.jsonl
+echo '{"idx": "manual-1", "args": ["Hello fleet world"]}' > task.jsonl
 ibmcloud ce fleet task create --fleet-id "$FLEET_ID" --tasks-from-local-file task.jsonl
 
-ibmcloud ce fleet task list --fleet-id "$FLEET_ID"     # task states; the index is the task_id
-ibmcloud ce fleet worker list --fleet-id "$FLEET_ID"   # workers; empty while the fleet is idle
-curl "$FN_URL/tasks/$TASK_ID" -H "$AUTH"                # the result, read by the function like any other
+# wait until the task succeeded
+ibmcloud ce fleet task list --fleet-id "$FLEET_ID"
+ibmcloud cos object-get --bucket "$BUCKET" --key interactive-wordcount/manual-1.json manual-1.json
 ```
 
 ## Security and retention
@@ -108,7 +109,10 @@ curl "$FN_URL/tasks/$TASK_ID" -H "$AUTH"                # the result, read by th
 `clean` deletes everything `deploy` created (function, API token secret, fleet, buildruns and trusted profile); the bucket content stays.
 
 ```bash
-./clean                                  # asks before every step
-./clean -y                               # no questions
-ICR_NAMESPACE=<ns> ./clean -y --images   # also delete the task images
+# asks before every step
+./clean
+# no questions
+./clean -y
+# also delete the task images
+ICR_NAMESPACE=<ns> ./clean -y --images
 ```
