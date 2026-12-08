@@ -49,11 +49,14 @@ TASK_ID_RE    = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f
 FORMATS       = {"md": ("output.md", "text/markdown; charset=utf-8"),
                  "json": ("output.json", "application/json")}
 
-# The fleet task: the docling CLI of the fleet image converts $1/$3.pdf into $2 and renames
-# the results to output.json and, last, output.md. A failed conversion writes nothing.
-TASK_SCRIPT = ('mkdir -p "$2" && docling --to md --to json --image-export-mode placeholder '
-               '--num-threads "${NUM_THREADS:-4}" --output "$2" "$1/$3.pdf" '
-               '&& mv "$2/$3.json" "$2/output.json" && mv "$2/$3.md" "$2/output.md"')
+# The fleet task: the docling CLI of the fleet image converts /data/input/<task_id>/$1.pdf
+# into /data/output/<task_id>/ and renames the results to output.json and, last, output.md.
+# Code Engine sets CE_TASK_INDEX to the task's index, which is the task_id. A failed
+# conversion writes nothing.
+TASK_SCRIPT = ('OUT="/data/output/$CE_TASK_INDEX"; mkdir -p "$OUT" '
+               '&& docling --to md --to json --image-export-mode placeholder --num-threads "${NUM_THREADS:-4}" '
+               '--output "$OUT" "/data/input/$CE_TASK_INDEX/$1.pdf" '
+               '&& mv "$OUT/$1.json" "$OUT/output.json" && mv "$OUT/$1.md" "$OUT/output.md"')
 
 # Status codes: 200, 202, 400, 401, 404, 405 and 502. Code Engine itself answers 409,
 # 413, 414, 416, 422, 424, 429, 431, 500, 502, 503, 507 and 299; only 502 is shared,
@@ -137,7 +140,7 @@ def _cos_put(key: str, data: bytes) -> None:
 def _add_task(task_id: str, name: str) -> None:
     url = f"{CE_API_BASE_URL}/v2/projects/{CE_PROJECT_ID}/fleets/{FLEET_ID}/add_tasks?version=2025-07-10"
     task = {"idx": task_id, "cmds": ["sh", "-c"],
-            "args": [TASK_SCRIPT, "sh", f"/data/input/{task_id}", f"/data/output/{task_id}", name]}
+            "args": [TASK_SCRIPT, "sh", name]}
     spec = {"tasks_specification": {"json": [task]}}
     status, body = _http("POST", url, {**_auth(), "Content-Type": "application/json"},
                          json.dumps(spec).encode(), 20)

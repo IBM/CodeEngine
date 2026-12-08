@@ -6,7 +6,7 @@ and characters of a text.
 ```mermaid
 flowchart LR
     Caller -->|"POST /tasks<br/>GET /tasks/{task_id}"| Fn["Function<br/>function/__main__.py"]
-    Fn -->|"add_tasks<br/>args = [task_id, text]"| Task["Fleet task<br/>task-container/entrypoint.py"]
+    Fn -->|"add_tasks<br/>args = [text]"| Task["Fleet task<br/>task-container/entrypoint.py"]
     Task -->|"COS mount:<br/>&lt;task_id&gt;.json"| COS[(COS bucket of<br/>fleet-output-store)]
     Fn -->|"read result"| COS
 ```
@@ -75,8 +75,8 @@ it has no worker left: the first request starts one, which takes a few minutes.
 
 ## How it works
 
-1. `POST /tasks` adds one fleet task with index `<task_id>` and the arguments
-   `<task_id> <text>`.
+1. `POST /tasks` adds one fleet task with index `<task_id>` and the text as argument. The
+   task reads its `<task_id>` from `CE_TASK_INDEX`, which Code Engine sets.
 2. The task counts words and characters and writes `<COS_PREFIX>/<task_id>.json` to the
    COS mount. If the task crashes, nothing is written and the request stays at 202.
 3. The function reads that file.
@@ -88,7 +88,7 @@ result to the bucket as usual:
 FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-wordcount") | .id')
 TASK_ID=$(uuidgen | tr A-Z a-z)
 
-jq -cn --arg id "$TASK_ID" '{idx: $id, args: [$id, "Hello fleet world"]}' > task.jsonl
+jq -cn --arg id "$TASK_ID" '{idx: $id, args: ["Hello fleet world"]}' > task.jsonl
 ibmcloud ce fleet task create --fleet-id "$FLEET_ID" --tasks-from-local-file task.jsonl
 
 ibmcloud ce fleet task list --fleet-id "$FLEET_ID"     # task states; the index is the task_id

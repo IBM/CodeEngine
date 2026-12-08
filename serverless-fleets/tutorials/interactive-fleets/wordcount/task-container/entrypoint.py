@@ -2,7 +2,7 @@
 """
 Fleet task — interactive-wordcount.
 
-Input : argv[1] = task_id, argv[2] = text
+Input : argv[1] = text; CE_TASK_INDEX (set by Code Engine) = task_id
 Output: ${RESULTS_DIR}/${COS_PREFIX}/${task_id}.json  (RESULTS_DIR is the COS mount)
           {"task_id", "status": "completed", "result": {"word_count", "char_count"},
            "finished_at", "processing_node"}
@@ -22,10 +22,12 @@ TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3 or not TASK_ID_RE.match(argv[1]):
-        print(f"[task] ERROR: usage: entrypoint.py <task_id> <text>, got {argv[1:]!r}", file=sys.stderr)
+    task_id = os.environ.get("CE_TASK_INDEX", "")
+    if len(argv) != 2 or not TASK_ID_RE.match(task_id):
+        print(f"[task] ERROR: usage: entrypoint.py <text> with CE_TASK_INDEX set, got {argv[1:]!r}, "
+              f"CE_TASK_INDEX={task_id!r}", file=sys.stderr)
         return 2
-    task_id, text = argv[1], argv[2]
+    text = argv[1]
     doc = {"task_id": task_id, "status": "completed",
            "result": {"word_count": len(text.split()), "char_count": len(text)},
            "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),

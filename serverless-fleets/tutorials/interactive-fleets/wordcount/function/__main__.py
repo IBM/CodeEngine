@@ -107,9 +107,9 @@ def _read_result(task_id: str) -> dict | None:
 
 
 def _add_task(task_id: str, text: str) -> None:
-    """One fleet task; the worker gets task_id and text as argv[1] and argv[2]."""
+    """One fleet task with index task_id; the worker gets the text as argv[1]."""
     url = f"{CE_API_BASE_URL}/v2/projects/{CE_PROJECT_ID}/fleets/{FLEET_ID}/add_tasks?version=2025-07-10"
-    task = {"idx": task_id, "args": [task_id, text]}
+    task = {"idx": task_id, "args": [text]}
     spec = {"tasks_specification": {"json": [task]}}
     status, body = _http("POST", url, {**_auth(), "Content-Type": "application/json"},
                          json.dumps(spec).encode(), 20)
