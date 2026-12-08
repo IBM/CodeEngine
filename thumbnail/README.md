@@ -627,7 +627,7 @@ Locked        false
 ```
 
 ```
-> export APIKEY=jtL0Z2ynl7RZs0U57lrWPou3xw2hnLo6D3wkORrwCbjE
+> export APIKEY=REDACTED
 ```
 <!-- export APIKEY=$(sed -n 's/^API Key[ ^t]*//p' < out | sed "s/ *//g") -->
 
