@@ -622,7 +622,7 @@ ID            ApiKey-aeff919a-99e7-402a-9552-4924f7535832
 Name          thumbnail-icr-apikey
 Description
 Created At    2021-04-04T17:16+0000
-API Key       jtL0Z2ynl7RZs0U57lrWPou3xw2hnLo6D3wkORrwCbjE
+API Key       REDACTED
 Locked        false
 ```
 
