@@ -1,0 +1,124 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# deploy — deploy interactive-docling.
+#
+#   1. Fleet with the official docling image; each task runs the docling CLI
+#   2. Trusted profile with IAM policies for the function
+#   3. API token secret and function (inline code from function/__main__.py)
+#
+# An existing fleet is kept; ./clean removes it.
+#
+# Usage:   ./deploy
+# Options: README.md, "Deploy"
+# ---------------------------------------------------------------------------
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+step() { echo; echo "═══ $* ═══"; }
+ok()   { echo "✔  $*"; }
+die()  { echo "✘  $*" >&2; exit 1; }
+# Print every ibmcloud call (API token masked).
+ibmcloud() { echo "\$ ibmcloud $*" | sed -E 's/(API_TOKEN=)[^ ]+/\1***/' >&2; command ibmcloud "$@"; }
+
+NAME_PREFIX="${NAME_PREFIX:-interactive-docling}"
+FLEET_NAME="${NAME_PREFIX}"
+FN_NAME="${NAME_PREFIX}-fn"
+AUTH_SECRET_NAME="${NAME_PREFIX}-fn-auth"
+TRUSTED_PROFILE_NAME="${NAME_PREFIX}-fn-access"
+COS_PREFIX="${COS_PREFIX:-interactive-docling}"
+OUTPUT_STORE="${OUTPUT_STORE:-fleet-output-store}"   # data store of the bucket
+
+fleet_id() {
+  ibmcloud ce fleet list --output json | jq -r --arg n "${FLEET_NAME}" 'first(.fleets[]? | select(.name == $n) | .id) // empty'
+}
+
+TASKS_STATE_STORE="${TASKS_STATE_STORE:-fleet-task-store}"
+SUBNETPOOL="${SUBNETPOOL:-fleet-subnetpool}"
+DOCLING_IMAGE="${DOCLING_IMAGE:-quay.io/docling-project/docling-serve-cpu:v1.40.0}"
+FLEET_WORKER_PROFILE="${FLEET_WORKER_PROFILE:-mx3d-24x240}"
+FLEET_CPU="${FLEET_CPU:-12}"
+FLEET_MEMORY="${FLEET_MEMORY:-120G}"
+FLEET_GPU="${FLEET_GPU:-}"
+FLEET_MAX_SCALE="${FLEET_MAX_SCALE:-4}"
+FLEET_MIN_SCALE="${FLEET_MIN_SCALE:-0}"
+FLEET_SCALE_DOWN_DELAY="${FLEET_SCALE_DOWN_DELAY:-300}"
+FN_RUNTIME="${FN_RUNTIME:-python-3.15}"
+MAX_EXECUTION_TIME="${MAX_EXECUTION_TIME:-120}"
+
+for tool in ibmcloud jq openssl; do type -P "${tool}" >/dev/null || die "${tool} is required"; done
+ibmcloud ce project current >/dev/null 2>&1 || die "Select a project: ibmcloud ce project select --name <project>"
+(( MAX_EXECUTION_TIME >= 30 && MAX_EXECUTION_TIME <= 120 )) || die "MAX_EXECUTION_TIME must be 30…120 (Code Engine maximum)"
+PDS=$(ibmcloud ce pds get --name "${OUTPUT_STORE}" --output json) || die "Data store ${OUTPUT_STORE} not found"
+COS_BUCKET=$(jq -r .data.bucket_name <<<"${PDS}")
+COS_REGION=$(jq -r .data.bucket_location <<<"${PDS}")
+COS_ENDPOINT="https://s3.direct.${COS_REGION}.cloud-object-storage.appdomain.cloud"
+echo "Bucket: ${COS_ENDPOINT}/${COS_BUCKET}/${COS_PREFIX}/"
+
+# ── 1. Fleet ─────────────────────────────────────────────────────────────────
+step "1/3  Fleet ${FLEET_NAME}"
+FLEET_ID=$(fleet_id)
+if [[ -n "${FLEET_ID}" ]]; then
+  ok "Fleet exists (${FLEET_ID})"
+else
+  if [[ -n "${FLEET_GPU}" ]]; then
+    RESOURCES=(--gpu "${FLEET_GPU}")
+  else
+    RESOURCES=(--worker-profile "${FLEET_WORKER_PROFILE}" --cpu "${FLEET_CPU}" --memory "${FLEET_MEMORY}")
+  fi
+  ibmcloud ce fleet create --name "${FLEET_NAME}" --image "${DOCLING_IMAGE}" \
+    --tasks-state-store "${TASKS_STATE_STORE}" --subnetpool-name "${SUBNETPOOL}" \
+    --mount-data-store "/data=${OUTPUT_STORE}:/${COS_PREFIX}" \
+    --env "NUM_THREADS=${FLEET_CPU}" "${RESOURCES[@]}" \
+    --scale-min "${FLEET_MIN_SCALE}" --scale-max "${FLEET_MAX_SCALE}" --scale-down-delay "${FLEET_SCALE_DOWN_DELAY}"
+  FLEET_ID=$(fleet_id)
+  [[ -n "${FLEET_ID}" ]] || die "Fleet ${FLEET_NAME} not found after creation"
+  ok "Fleet created (${FLEET_ID})"
+fi
+
+# ── 2. Trusted profile ───────────────────────────────────────────────────────
+# The function exchanges its compute resource token for an IAM token of this profile:
+# Writer on the project (add_tasks), Content Reader + Object Writer on the bucket.
+step "2/3  Trusted profile ${TRUSTED_PROFILE_NAME}"
+PROJECT=$(ibmcloud ce project get --name "$(ibmcloud ce project current --output json | jq -r .name)" --output json)
+PROJECT_CRN=$(jq -r .crn <<<"${PROJECT}")
+PROJECT_GUID=$(jq -r .guid <<<"${PROJECT}")
+if [[ -n "${COS_INSTANCE_NAME:-}" ]]; then
+  COS_INSTANCE_GUID=$(ibmcloud resource service-instance "${COS_INSTANCE_NAME}" --output json | jq -r '.[0].guid')
+else
+  COS_INSTANCES=$(ibmcloud resource service-instances --service-name cloud-object-storage --output json)
+  [[ $(jq length <<<"${COS_INSTANCES}") == 1 ]] || die "Several COS instances; set COS_INSTANCE_NAME"
+  COS_INSTANCE_GUID=$(jq -r '.[0].guid' <<<"${COS_INSTANCES}")
+fi
+
+if ! ibmcloud iam trusted-profile "${TRUSTED_PROFILE_NAME}" >/dev/null 2>&1; then
+  ibmcloud iam trusted-profile-create "${TRUSTED_PROFILE_NAME}"
+  ibmcloud iam trusted-profile-link-create "${TRUSTED_PROFILE_NAME}" --name "ce-fn-${FN_NAME}" \
+    --cr-type CE --link-crn "${PROJECT_CRN}" --link-component-type function --link-component-name "${FN_NAME}"
+  ibmcloud iam trusted-profile-policy-create "${TRUSTED_PROFILE_NAME}" \
+    --roles Writer --service-name codeengine --service-instance "${PROJECT_GUID}"
+  ibmcloud iam trusted-profile-policy-create "${TRUSTED_PROFILE_NAME}" \
+    --roles "Content Reader,Object Writer" --service-name cloud-object-storage \
+    --service-instance "${COS_INSTANCE_GUID}" --resource-type bucket --resource "${COS_BUCKET}"
+fi
+ok "Trusted profile ready"
+
+# ── 3. API token and function ────────────────────────────────────────────────
+step "3/3  Function ${FN_NAME}"
+ibmcloud ce secret get --name "${AUTH_SECRET_NAME}" >/dev/null 2>&1 \
+  || ibmcloud ce secret create --name "${AUTH_SECRET_NAME}" --from-literal "API_TOKEN=$(openssl rand -hex 32)" >/dev/null
+
+FN_ARGS=(--name "${FN_NAME}" --runtime "${FN_RUNTIME}" --inline-code "${SCRIPT_DIR}/function/__main__.py"
+         --maxexecutiontime "${MAX_EXECUTION_TIME}" --trusted-profiles-enabled=true
+         --env "FLEET_ID=${FLEET_ID}" --env "TRUSTED_PROFILE_NAME=${TRUSTED_PROFILE_NAME}"
+         --env "COS_BUCKET=${COS_BUCKET}" --env "COS_ENDPOINT=${COS_ENDPOINT}" --env "COS_PREFIX=${COS_PREFIX}"
+         --env "MAX_EXECUTION_TIME=${MAX_EXECUTION_TIME}")
+if ibmcloud ce fn get --name "${FN_NAME}" >/dev/null 2>&1; then
+  ibmcloud ce fn update "${FN_ARGS[@]}"
+else
+  ibmcloud ce fn create "${FN_ARGS[@]}" --env-from-secret "${AUTH_SECRET_NAME}"
+fi
+FN_URL=$(ibmcloud ce fn get --name "${FN_NAME}" --output json | jq -r .endpoint)
+
+echo
+ok "Deployed — fleet ${FLEET_NAME} (${FLEET_ID}), function ${FN_URL}"
+echo "Example commands: README.md, section \"API\""
