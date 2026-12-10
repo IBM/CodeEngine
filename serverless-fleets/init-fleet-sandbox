@@ -23,13 +23,13 @@ uuid=$(uuidgen | tr '[:upper:]' '[:lower:]' | awk -F- '{print $1}')
 resource_group_name=${RESOURCE_GROUP:="${NAME_PREFIX}--rg"}
 ce_project_name="${NAME_PREFIX}--ce-project"
 vpc_name="${NAME_PREFIX}--is-vpc"
-sshkey_name="${NAME_PREFIX}--sshkey"
 cos_name="${NAME_PREFIX}--cos"
 cos_bucket_name_taskstore="${NAME_PREFIX}-taskstore-${uuid}"
 cos_bucket_name_input="${NAME_PREFIX}-input-${uuid}"
 cos_bucket_name_output="${NAME_PREFIX}-output-${uuid}"
 
 vpegw_icr=${NAME_PREFIX}--is-vpegw-icr
+vpegw_iam=${NAME_PREFIX}--is-vpegw-iam
 vpegw_cos=${NAME_PREFIX}--is-vpegw-cos
 vpegw_icl=${NAME_PREFIX}--is-vpegw-icl
 vpegw_monitoring=${NAME_PREFIX}--is-vpegw-monitoring
@@ -67,14 +67,7 @@ function clean() {
 
         ibmcloud is endpoint-gateway-delete "${vpegw_icr}" --force 2>/dev/null
         ibmcloud is endpoint-gateway-delete "${vpegw_cos}" --force 2>/dev/null
-
-        ibmcloud is key-delete ${sshkey_name} --force 2>/dev/null
-        
-        # START Remove old legacy components
-        ibmcloud is subnet-public-gateway-detach $vpc_name-subnet --force 2>/dev/null
-        ibmcloud is subnet-delete $vpc_name-subnet --force 2>/dev/null
-        ibmcloud is public-gateway-delete $vpc_name-gateway --force 2>/dev/null
-        # END Remove old legacy components
+        ibmcloud is endpoint-gateway-delete "${vpegw_iam}" --force 2>/dev/null
 
         for i in {1..3}
         do
@@ -351,25 +344,6 @@ if ! ibmcloud is network-acl $vpc_name-acl $vpc_name >/dev/null 2>&1; then
 fi
 
 #
-# Cleanup the old single-zone subnet and public gateway
-print_msg "\nCleanup old VPC components from previous versions of this script"
-if ibmcloud is subnet-public-gateway $vpc_name-subnet >/dev/null 2>&1; then
-    ibmcloud is subnet-public-gateway-detach $vpc_name-subnet --force 2>/dev/null
-fi
-if ibmcloud is public-gateway $vpc_name-gateway >/dev/null 2>&1; then
-    ibmcloud is public-gateway-delete $vpc_name-gateway --force 2>/dev/null
-fi
-if ibmcloud is endpoint-gateway "${icl_name}-vpegw" --vpc $vpc_name >/dev/null 2>&1; then
-    ibmcloud is endpoint-gateway-delete "${icl_name}-vpegw" --force 2>/dev/null
-fi
-if ibmcloud is endpoint-gateway "${sysdig_name}-vpegw" --vpc $vpc_name >/dev/null 2>&1; then
-    ibmcloud is endpoint-gateway-delete "${sysdig_name}-vpegw" --force 2>/dev/null
-fi
-if ibmcloud is subnet $vpc_name-subnet $vpc_name >/dev/null 2>&1; then
-    ibmcloud is subnet-delete $vpc_name-subnet --force 2>/dev/null
-fi
-
-#
 # Create the VPC subnet(s)
 for i in {1..3}
 do
@@ -448,6 +422,26 @@ if ! ibmcloud is endpoint-gateway "$vpegw_icr" --vpc $vpc_name >/dev/null 2>&1; 
         --dns-resolution-binding-mode disabled
     if [ $? -ne 0 ]; then
         print_error "ICR VPE Gateway creation failed!"
+        abortScript
+    fi
+fi
+
+
+#
+# Creating the VPE Gateway for IAM
+if ! ibmcloud is endpoint-gateway "$vpegw_iam" --vpc $vpc_name >/dev/null 2>&1; then
+    print_msg "\nCreating a VPE Gateway to connect to IAM (endpoint: private.iam.cloud.ibm.com)..."
+    ibmcloud is endpoint-gateway-create \
+        --vpc $vpc_name \
+        --sg $vpc_name-group \
+        --target "crn:v1:bluemix:public:iam-svcs:global:::endpoint:private.iam.cloud.ibm.com" \
+        --name "$vpegw_iam" \
+        --new-reserved-ip "{\"subnet\": {\"id\": \"${subnet_id_1}\"},\"name\":\"${vpegw_iam}-ip-1\",\"auto_delete\":true}" \
+        --new-reserved-ip "{\"subnet\": {\"id\": \"${subnet_id_2}\"},\"name\":\"${vpegw_iam}-ip-2\",\"auto_delete\":true}" \
+        --new-reserved-ip "{\"subnet\": {\"id\": \"${subnet_id_3}\"},\"name\":\"${vpegw_iam}-ip-3\",\"auto_delete\":true}" \
+        --dns-resolution-binding-mode disabled
+    if [ $? -ne 0 ]; then
+        print_error "IAM VPE Gateway creation failed!"
         abortScript
     fi
 fi
@@ -690,20 +684,6 @@ if [[ "$SETUP_MONITORING" == "true" ]]; then
     ibmcloud ce secret update -n codeengine-fleet-defaults \
         --from-literal monitoring_ingestion_region="${REGION}" \
         --from-literal monitoring_ingestion_key="${sysdig_access_key}"
-fi
-
-## Cleanup experimental artifacts
-if ibmcloud ce secret get --name fleet-ssh-secret >/dev/null 2>&1; then
-    ibmcloud ce secret delete --name fleet-ssh-secret --force
-fi
-if ibmcloud ce configmap get --name fleet-vpc-config >/dev/null 2>&1; then
-    ibmcloud ce configmap delete --name fleet-vpc-config --force
-fi
-if ibmcloud ce secret get --name fleet-cos-config >/dev/null 2>&1; then
-    ibmcloud ce secret delete --name fleet-cos-config --force
-fi
-if ibmcloud ce secret get --name fleet-observability-config >/dev/null 2>&1; then
-    ibmcloud ce secret delete --name fleet-observability-config --force
 fi
 
 print_msg "\nThe Fleet demo sandbox has been configured. Please be aware that the created resources will occur costs in your account."
