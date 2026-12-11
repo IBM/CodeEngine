@@ -17,13 +17,13 @@ flowchart LR
     subgraph CE["Code Engine (managed)"]
         job["Job<br/>(project with all outbound<br/>traffic disallowed)"]
         vpe["VPE gateway<br/>(Private Path connection<br/>3 multi-zone IPs)"]
-        job -->|"proxy.ce-&lt;id&gt;.intra:443<br/>or VPE IP :443"| vpe
+        job -->|"proxy.ce-[id].intra:443<br/>or VPE IP:443"| vpe
     end
 
     subgraph VPC["Your VPC, single zone, subnet /28"]
         pps["Private Path service<br/>default policy: deny<br/>Code Engine account: review"]
         ppnlb["Private Path NLB<br/>TCP :443"]
-        alb["Private application load balancer<br/>TCP :443 (TLS passthrough)<br/>SNI listener policies:<br/>• www.google.com -> pool google-com<br/>• httpbin.org -> pool httpbin-org<br/>• default -> pool none (empty)"]
+        alb["Private application load balancer<br/>TCP :443 (TLS passthrough)<br/>SNI listener policies:<br/>- www.google.com: pool google-com<br/>- httpbin.org: pool httpbin-org<br/>- default: pool none (empty)"]
         pgw["Public gateway<br/>(stable floating IP)"]
         pps --> ppnlb --> alb --> pgw
     end
@@ -31,8 +31,8 @@ flowchart LR
     vpe -->|"Private Path"| pps
     pgw -->|"allowlisted source IP"| ext1["www.google.com"]
     pgw -->|"allowlisted source IP"| ext2["httpbin.org"]
-    alb -. "unmatched SNI (pool none)" .-x ext3["www.nasa.gov<br/>(connection reset)"]
-    job -. "direct request (blocked)" .-x ext1
+    alb -.->|"unmatched SNI (blocked)"| ext3["www.nasa.gov"]
+    job -.->|"direct request (blocked)"| ext1
 ```
 
 | Component | Purpose |
