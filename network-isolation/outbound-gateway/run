@@ -1,0 +1,615 @@
+#!/bin/bash
+
+# Env vars
+CLEANUP_ON_ERROR=${CLEANUP_ON_ERROR:=false}
+CLEANUP_ON_SUCCESS=${CLEANUP_ON_SUCCESS:=false}
+REGION="${REGION:=eu-es}"
+NAME_PREFIX="${NAME_PREFIX:=ce-outbound-gateway}"
+# Dependent variables
+resource_group_name="${NAME_PREFIX}--rg"
+ce_project_name="${NAME_PREFIX}--ce-project"
+ce_job_name="outbound-gateway-client"
+ce_jobrun_name="${ce_job_name}-run"
+ce_vpegatewayconnection_name="outbound-gateway"
+vpc_name="${NAME_PREFIX}--is-vpc"
+pgw_name="${vpc_name}-gateway"
+subnet_name="${vpc_name}-subnet"
+acl_name="${vpc_name}-acl"
+sg_name="${vpc_name}-alb-group"
+alb_name="${vpc_name}-alb"
+alb_pool_none_name="${vpc_name}-alb-pool-none"
+alb_pool_google_name="${vpc_name}-alb-pool-google-com"
+alb_pool_httpbin_name="${vpc_name}-alb-pool-httpbin-org"
+alb_policy_google_name="${vpc_name}-alb-policy-google-com"
+alb_policy_httpbin_name="${vpc_name}-alb-policy-httpbin-org"
+ppnlb_name="${vpc_name}-ppnlb"
+ppnlb_pool_name="${vpc_name}-ppnlb-pool"
+pps_name="${vpc_name}-pps"
+
+# ==============================
+# COMMON FUNCTIONS
+# ==============================
+RED="\033[31m"
+BLUE="\033[94m"
+GREEN="\033[32m"
+ENDCOLOR="\033[0m"
+
+function print_error {
+    echo -e "${RED}\n==========================================${ENDCOLOR}"
+    echo -e "${RED} FAILED${ENDCOLOR}"
+    echo -e "${RED}==========================================\n${ENDCOLOR}"
+    echo -e "${RED}$1${ENDCOLOR}"
+    echo ""
+}
+function print_msg {
+    echo -e "${BLUE}$1${ENDCOLOR}"
+}
+function print_success {
+    echo -e "${GREEN}$1${ENDCOLOR}"
+}
+
+# Helper function to check whether prerequisites are installed
+function check_prerequisites {
+    # Ensure that jq tool is installed
+    if ! command -v jq &>/dev/null; then
+        print_error "'jq' tool is not installed"
+        exit 1
+    fi
+
+    # Ensure that openssl tool is installed
+    if ! command -v openssl &>/dev/null; then
+        print_error "'openssl' tool is not installed"
+        exit 1
+    fi
+}
+
+# helper function to check whether IBM Cloud CLI plugins should get updated, or not
+function ensure_plugin_is_up_to_date() {
+    echo "Checking $1 ..."
+    # check whether plugin is installed
+    if ! ibmcloud plugin show $1 -q >/dev/null; then
+        # install it
+        ibmcloud plugin install $1 -f --quiet
+    else
+        # check whether there is an update available
+        ibmcloud plugin update $1 -f --quiet
+    fi
+}
+
+# helper function that waits until a command fails, which means that the resource it queries does not exist anymore
+function wait_until_gone() {
+    local counter=0
+    while "$@" >/dev/null 2>&1; do
+        sleep 5
+        counter=$((counter + 1))
+        if ((counter > 60)); then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# helper function that waits until a VPC load balancer is fully provisioned, and thus ready to get modified
+function wait_for_lb_active() {
+    local counter=0
+    while ! [[ $(ibmcloud is load-balancer $1 --output json | jq -r '.provisioning_status') == "active" ]]; do
+        sleep 10
+        counter=$((counter + 1))
+        if ((counter > 60)); then
+            print_error "The load balancer '$1' does not became active as expected.\nRun 'ibmcloud is load-balancer $1' for further insights"
+            abortScript
+        fi
+    done
+}
+
+# Clean up previous run
+function clean() {
+    (
+        # Delete the Code Engine project first, which removes the VPE gateway connected to the Private Path service
+        ibmcloud ce project select --name $ce_project_name --quiet 2>/dev/null
+        if [ $? == 0 ]; then
+            ibmcloud ce project delete --name $ce_project_name --force --hard --no-wait
+        fi
+
+        # Delete the Private Path service. This fails as long as the VPE gateway of the Code Engine project exists
+        counter=0
+        until ibmcloud is private-path-service-gateway-delete $pps_name --force >/dev/null 2>&1 || ! ibmcloud is private-path-service-gateway $pps_name >/dev/null 2>&1; do
+            sleep 10
+            counter=$((counter + 1))
+            if ((counter > 30)); then
+                print_error "Failed to delete the Private Path service '$pps_name'. Please make sure to delete remaining resources manually to avoid unwanted charges."
+                exit 1
+            fi
+        done
+        wait_until_gone ibmcloud is private-path-service-gateway $pps_name
+
+        ibmcloud is load-balancer-delete $ppnlb_name --force >/dev/null 2>&1
+        ibmcloud is load-balancer-delete $alb_name --force >/dev/null 2>&1
+        wait_until_gone ibmcloud is load-balancer $ppnlb_name
+        wait_until_gone ibmcloud is load-balancer $alb_name
+
+        ibmcloud is subnet-delete $subnet_name --force 2>/dev/null
+        wait_until_gone ibmcloud is subnet $subnet_name
+        ibmcloud is network-acl-delete $acl_name --force 2>/dev/null
+        ibmcloud is public-gateway-delete $pgw_name --force 2>/dev/null
+        ibmcloud is security-group-delete $sg_name --force 2>/dev/null
+        ibmcloud is vpc-delete $vpc_name --force 2>/dev/null
+        wait_until_gone ibmcloud is vpc $vpc_name
+
+        ibmcloud resource group $resource_group_name --quiet 2>/dev/null
+        if [[ $? == 0 ]]; then
+            COUNTER=0
+            # some resources are deleted with some delay. Hence, the script waits before exiting with an error
+            while (("$(ibmcloud resource service-instances --type all -g $resource_group_name --output json | jq -r '. | length')" > 0)); do
+                sleep 5
+                COUNTER=$((COUNTER + 1))
+                if ((COUNTER > 30)); then
+                    print_error "Cleanup failed! Please make sure to delete remaining resources manually to avoid unwanted charges."
+                    ibmcloud resource service-instances --type all -g $resource_group_name
+                    exit 1
+                fi
+            done
+        fi
+
+        ibmcloud resource group-delete $resource_group_name --force 2>/dev/null
+    )
+}
+
+function abortScript() {
+    if [[ "${CLEANUP_ON_ERROR}" == true ]]; then
+        clean
+    else
+        print_msg "\nSkipping deletion of the created IBM Cloud resources. Please be aware that the created resources will occur costs in your account."
+        echo "$ ibmcloud resource service-instances --type all -g $resource_group_name"
+        ibmcloud resource service-instances --type all -g $resource_group_name
+    fi
+    exit 1
+}
+
+# ==============================
+# MAIN SCRIPT FLOW
+# ==============================
+
+print_msg "\n================================================================"
+print_msg " Setting up \"Code Engine -> dedicated outbound gateway\" sample"
+print_msg "================================================================\n"
+
+echo ""
+echo "Please note: This script will install various IBM Cloud resources within the resource group '$resource_group_name'."
+
+print_msg "\nChecking prerequisites ..."
+check_prerequisites
+
+# Ensure that latest versions of used IBM Cloud ClI is installed
+print_msg "\nPulling latest IBM Cloud CLI release ..."
+ibmcloud update --force
+
+# Ensure that latest versions of used IBM Cloud CLI plugins are installed
+print_msg "\nInstalling required IBM Cloud CLI plugins ..."
+ensure_plugin_is_up_to_date code-engine
+ensure_plugin_is_up_to_date vpc-infrastructure
+
+print_msg "\nTargetting IBM Cloud region '$REGION' ..."
+ibmcloud target -r $REGION
+
+print_msg "\nCleaning up the remains of previous executions ..."
+clean
+[[ "$1" == "clean" ]] && print_success "\n==========================================\n DONE\n==========================================\n" && exit 0
+
+#
+# Create the resource group, if it does not exist
+ibmcloud resource group $resource_group_name --quiet
+if [ $? != 0 ]; then
+    print_msg "\nCreating resource group '$resource_group_name' ..."
+    ibmcloud resource group-create $resource_group_name
+fi
+print_msg "\nTargetting resource group '$resource_group_name' ..."
+ibmcloud target -g $resource_group_name
+
+#
+# Create the VPC
+print_msg "Creating the VPC '$vpc_name' ..."
+ibmcloud is vpc-create $vpc_name --resource-group-name $resource_group_name
+if [ $? -ne 0 ]; then
+    print_error "VPC creation failed!"
+    abortScript
+fi
+
+#
+# Wait for the VPC to become available
+print_msg "\nWaiting for the VPC $vpc_name to become available ..."
+COUNTER=0
+while ! [[ $(ibmcloud is vpc $vpc_name --output json | jq -r '.status') == "available" ]]; do
+    sleep 2
+    COUNTER=$((COUNTER + 1))
+    if ((COUNTER > 10)); then
+        echo $(ibmcloud is vpc $vpc_name)
+        print_error "The VPC does not became ready as expected.\nRun 'ibmcloud is vpc $vpc_name' for further insights"
+        abortScript
+    fi
+done
+echo "VPC '$vpc_name' is now available, now!"
+
+#
+# Create the Public gateway. All traffic towards the public internet leaves the VPC through this gateway.
+# Its floating IP address is the stable source IP address, that can be added to the allowlist of the external service.
+print_msg "\nCreating the VPC Public gateway '$pgw_name' ..."
+ibmcloud is public-gateway-create $pgw_name $vpc_name $REGION-1 --resource-group-name $resource_group_name
+if [ $? -ne 0 ]; then
+    print_error "VPC Public gateway creation failed!"
+    abortScript
+fi
+
+#
+# Create the Network ACL
+print_msg "\nCreating the VPC Network ACL '$acl_name' ..."
+ibmcloud is network-acl-create $acl_name $vpc_name --rules '[{ "name": "egress", "action": "allow", "destination": "0.0.0.0/0", "direction": "outbound", "source": "0.0.0.0/0", "protocol": "icmp_tcp_udp" }, { "name": "ingress", "action": "allow", "destination": "0.0.0.0/0", "direction": "inbound", "source": "0.0.0.0/0", "protocol": "icmp_tcp_udp" }]'
+if [ $? -ne 0 ]; then
+    print_error "VPC Network ACL creation failed!"
+    abortScript
+fi
+
+#
+# Create the VPC subnet (single zone, /28 = 16 IP addresses)
+print_msg "\nCreating the VPC Subnet '$subnet_name' ..."
+ibmcloud is subnet-create $subnet_name $vpc_name --zone $REGION-1 --resource-group-name $resource_group_name --ipv4-address-count 16 --pgw $pgw_name --acl $acl_name
+if [ $? -ne 0 ]; then
+    print_error "VPC Subnet creation failed!"
+    abortScript
+fi
+subnet_cidr=$(ibmcloud is subnet $subnet_name --output json | jq -r '.ipv4_cidr_block')
+echo "Subnet CIDR: '$subnet_cidr'"
+
+#
+# Create the security group of the application load balancer and its rules
+# The Private Path network load balancer does not support security groups. Access to it is controlled by the Private Path service
+print_msg "\nCreating the VPC Security group '$sg_name' ..."
+ibmcloud is security-group-create $sg_name $vpc_name --resource-group-name $resource_group_name
+if [ $? -ne 0 ]; then
+    print_error "VPC Security group creation failed!"
+    abortScript
+fi
+
+print_msg "\nCreating required VPC Security group rules ..."
+# inbound: only the Private Path network load balancer, which resides in the same subnet, is allowed to talk to the application load balancer
+ibmcloud is security-group-rule-add $sg_name inbound tcp --port-min 443 --port-max 443 --remote $subnet_cidr --vpc $vpc_name >/dev/null
+# outbound: the traffic towards the external service, the health checks towards it, and the DNS resolution of its FQDN
+# see https://cloud.ibm.com/docs/vpc?topic=vpc-troubleshoot-lb-health-check-fqdn-resolution
+ibmcloud is security-group-rule-add $sg_name outbound tcp --port-min 443 --port-max 443 --vpc $vpc_name >/dev/null
+ibmcloud is security-group-rule-add $sg_name outbound udp --port-min 53 --port-max 53 --remote 161.26.0.0/16 --vpc $vpc_name >/dev/null
+echo "Done"
+
+print_msg "\nPrinting the VPC Security group '$sg_name' ..."
+ibmcloud is security-group $sg_name
+
+#
+# Create the application load balancer, that forwards all traffic to the external service
+# see: https://cloud.ibm.com/docs/vpc?topic=vpc-load-balancers
+print_msg "\nCreating the VPC private application load balancer '$alb_name' ..."
+ibmcloud is load-balancer-create $alb_name private --family application --subnet $subnet_name --sg $sg_name --resource-group-name $resource_group_name
+if [ $? -ne 0 ]; then
+    print_error "VPC application load balancer creation failed!"
+    abortScript
+fi
+print_msg "\nWaiting for the VPC application load balancer '$alb_name' to become active (This can take several minutes) ..."
+wait_for_lb_active $alb_name
+
+# Create the default ALB pool "none" without any active members. Unmatched SNI requests are routed here and fail.
+print_msg "\nCreating the default VPC application load balancer pool '$alb_pool_none_name' (no active members) ..."
+ibmcloud is load-balancer-pool-create $alb_pool_none_name $alb_name round_robin tcp 10 2 5 tcp --health-monitor-port 443
+if [ $? -ne 0 ]; then
+    print_error "VPC application load balancer pool '$alb_pool_none_name' creation failed!"
+    abortScript
+fi
+wait_for_lb_active $alb_name
+
+alb_pool_none_id=$(ibmcloud is load-balancer-pool $alb_name $alb_pool_none_name --output JSON | jq -r '.id')
+echo "alb_pool_none_id: '$alb_pool_none_id'"
+
+# Create the ALB pool "google-com" with member www.google.com:443
+print_msg "\nCreating the VPC application load balancer pool '$alb_pool_google_name' ..."
+ibmcloud is load-balancer-pool-create $alb_pool_google_name $alb_name round_robin tcp 10 2 5 tcp --health-monitor-port 443
+if [ $? -ne 0 ]; then
+    print_error "VPC application load balancer pool '$alb_pool_google_name' creation failed!"
+    abortScript
+fi
+wait_for_lb_active $alb_name
+
+print_msg "\nAdding 'www.google.com' as a member to the application load balancer pool '$alb_pool_google_name' ..."
+ibmcloud is load-balancer-pool-member-create $alb_name $alb_pool_google_name 443 www.google.com
+if [ $? -ne 0 ]; then
+    print_error "Adding 'www.google.com' as a member to pool '$alb_pool_google_name' failed!"
+    abortScript
+fi
+wait_for_lb_active $alb_name
+
+alb_pool_google_id=$(ibmcloud is load-balancer-pool $alb_name $alb_pool_google_name --output JSON | jq -r '.id')
+echo "alb_pool_google_id: '$alb_pool_google_id'"
+
+# Create the ALB pool "httpbin-org" with member httpbin.org:443
+print_msg "\nCreating the VPC application load balancer pool '$alb_pool_httpbin_name' ..."
+ibmcloud is load-balancer-pool-create $alb_pool_httpbin_name $alb_name round_robin tcp 10 2 5 tcp --health-monitor-port 443
+if [ $? -ne 0 ]; then
+    print_error "VPC application load balancer pool '$alb_pool_httpbin_name' creation failed!"
+    abortScript
+fi
+wait_for_lb_active $alb_name
+
+print_msg "\nAdding 'httpbin.org' as a member to the application load balancer pool '$alb_pool_httpbin_name' ..."
+ibmcloud is load-balancer-pool-member-create $alb_name $alb_pool_httpbin_name 443 httpbin.org
+if [ $? -ne 0 ]; then
+    print_error "Adding 'httpbin.org' as a member to pool '$alb_pool_httpbin_name' failed!"
+    abortScript
+fi
+wait_for_lb_active $alb_name
+
+alb_pool_httpbin_id=$(ibmcloud is load-balancer-pool $alb_name $alb_pool_httpbin_name --output JSON | jq -r '.id')
+echo "alb_pool_httpbin_id: '$alb_pool_httpbin_id'"
+
+# Create the ALB listener with default pool "none"
+print_msg "\nCreating the listener for the VPC application load balancer '$alb_name' with default pool '$alb_pool_none_name' ..."
+listener_json=$(ibmcloud is load-balancer-listener-create $alb_name --port 443 --protocol tcp --default-pool $alb_pool_none_id --output JSON)
+if [ $? -ne 0 ]; then
+    print_error "VPC application load balancer listener creation for port 443 failed!"
+    abortScript
+fi
+alb_listener_id=$(echo "$listener_json" | jq -r '.id')
+wait_for_lb_active $alb_name
+
+# Create front-end listener policy for SNI www.google.com -> pool google-com
+print_msg "\nCreating listener policy for SNI 'www.google.com' forwarding to pool '$alb_pool_google_name' ..."
+ibmcloud is load-balancer-listener-policy-create $alb_name $alb_listener_id \
+    --priority 1 \
+    --action forward_to_pool \
+    --target $alb_pool_google_id \
+    --name $alb_policy_google_name \
+    --rules '[{"condition": "equals", "type": "sni_hostname", "value": "www.google.com"}]'
+if [ $? -ne 0 ]; then
+    print_error "Creating listener policy for 'www.google.com' failed!"
+    abortScript
+fi
+wait_for_lb_active $alb_name
+
+# Create front-end listener policy for SNI httpbin.org -> pool httpbin-org
+print_msg "\nCreating listener policy for SNI 'httpbin.org' forwarding to pool '$alb_pool_httpbin_name' ..."
+ibmcloud is load-balancer-listener-policy-create $alb_name $alb_listener_id \
+    --priority 2 \
+    --action forward_to_pool \
+    --target $alb_pool_httpbin_id \
+    --name $alb_policy_httpbin_name \
+    --rules '[{"condition": "equals", "type": "sni_hostname", "value": "httpbin.org"}]'
+if [ $? -ne 0 ]; then
+    print_error "Creating listener policy for 'httpbin.org' failed!"
+    abortScript
+fi
+wait_for_lb_active $alb_name
+
+#
+# Create the Private Path network load balancer, that exposes the application load balancer
+# see: https://cloud.ibm.com/docs/vpc?topic=vpc-ppnlb-ui-creating-private-path-network-load-balancer&interface=cli
+print_msg "\nCreating the VPC Private Path network load balancer '$ppnlb_name' ..."
+ibmcloud is load-balancer-create $ppnlb_name private-path --family network --subnet $subnet_name --resource-group-name $resource_group_name
+if [ $? -ne 0 ]; then
+    print_error "VPC Private Path network load balancer creation failed!"
+    abortScript
+fi
+print_msg "\nWaiting for the VPC Private Path network load balancer '$ppnlb_name' to become active (This can take several minutes) ..."
+wait_for_lb_active $ppnlb_name
+
+# Create a LB pool
+print_msg "\nCreating the VPC Network load balancer pool '$ppnlb_pool_name' ..."
+ibmcloud is load-balancer-pool-create $ppnlb_pool_name $ppnlb_name weighted_round_robin tcp 10 2 5 tcp --health-monitor-port 443
+if [ $? -ne 0 ]; then
+    print_error "VPC Network load balancer pool creation failed!"
+    abortScript
+fi
+wait_for_lb_active $ppnlb_name
+
+# Create a LB member. A Private Path network load balancer can target an application load balancer
+print_msg "\nAdd the application load balancer '$alb_name' as a member to the load balancer pool '$ppnlb_pool_name' ..."
+ibmcloud is load-balancer-pool-member-create $ppnlb_name $ppnlb_pool_name 443 $alb_name --target-type load_balancer
+if [ $? -ne 0 ]; then
+    print_error "Adding the application load balancer '$alb_name' as a member to the load balancer pool failed!"
+    abortScript
+fi
+wait_for_lb_active $ppnlb_name
+
+ppnlb_pool_id=$(ibmcloud is load-balancer-pool $ppnlb_name $ppnlb_pool_name --output JSON | jq -r '.id')
+echo "ppnlb_pool_id: '$ppnlb_pool_id'"
+
+# Create a LB listener
+print_msg "\nCreating the listener for VPC Network load balancer '$ppnlb_name' ..."
+ibmcloud is load-balancer-listener-create $ppnlb_name --port-min 443 --port-max 443 --protocol tcp --default-pool $ppnlb_pool_id
+if [ $? -ne 0 ]; then
+    print_error "VPC Network load balancer front-end listener creation for port 443 failed!"
+    abortScript
+fi
+wait_for_lb_active $ppnlb_name
+
+#
+# Create the Private Path service
+# see: https://cloud.ibm.com/docs/vpc?topic=vpc-private-path-service-about&interface=cli
+#
+# The Code Engine account ID, which is needed to create an account specific policy, is not known upfront. It is revealed by
+# the connection request of the Code Engine project. Therefore, the service gets created with the default policy "review"
+# and is switched to the default policy "deny" as soon as the account policy for Code Engine is in place.
+random_chars=$(openssl rand -hex 6)
+pps_service_endpoint="proxy.ce-$random_chars.intra"
+print_msg "\nCreating the VPC Private Path service '$pps_name' for the service endpoint '$pps_service_endpoint' ..."
+ibmcloud is private-path-service-gateway-create --name $pps_name --default-access-policy review --zonal-affinity true --service-endpoints $pps_service_endpoint --load-balancer $ppnlb_name --resource-group-name $resource_group_name
+if [ $? -ne 0 ]; then
+    print_error "VPC Private Path service creation failed!"
+    abortScript
+fi
+
+# Obtain the Private Path service CRN
+pps_instance=$(ibmcloud is private-path-service-gateway $pps_name --output JSON)
+pps_instance_crn=$(echo "$pps_instance" | jq -r '.crn')
+pps_instance_id=$(echo "$pps_instance" | jq -r '.id')
+echo "pps_instance_crn: '$pps_instance_crn', pps_instance_id: '$pps_instance_id'"
+
+# Publish the Private Path service
+# see: https://cloud.ibm.com/docs/vpc?topic=vpc-pps-activating&interface=cli
+print_msg "\nPublish VPC Private Path service '$pps_name' so that it can be accessed from outside of the current account ..."
+ibmcloud is private-path-service-gateway-publish $pps_name
+if [ $? -ne 0 ]; then
+    print_error "Publishing the Private Path service '$pps_name' failed!"
+    abortScript
+fi
+
+#
+# Create the Code Engine project
+print_msg "\nCreating the Code Engine project '$ce_project_name' ..."
+ibmcloud ce project create --name $ce_project_name
+if [ $? -ne 0 ]; then
+    print_error "Code Engine project creation failed!"
+    abortScript
+fi
+project_guid=$(ibmcloud ce project current --output json | jq -r '.guid')
+
+#
+# Create the Code Engine job.
+# This must happen, before the outbound traffic of the project gets restricted, because the build needs access to the public internet.
+print_msg "\nCreating a Code Engine job '$ce_job_name' that sends requests through the dedicated outbound gateway ..."
+ibmcloud ce job create --name $ce_job_name \
+    --build-source ./ce-job \
+    --env PROXY_HOST=$pps_service_endpoint \
+    --memory 0.5G \
+    --cpu 0.25 \
+    --wait
+if [ $? -ne 0 ]; then
+    print_error "Code Engine job creation failed!"
+    abortScript
+fi
+
+#
+# Create the Private Path integration
+print_msg "\nCreating the Private Path connection '$ce_vpegatewayconnection_name' ..."
+ibmcloud ce connectivity outbound create \
+    --name $ce_vpegatewayconnection_name \
+    --format private_path_service_gateway \
+    --pps-crn $pps_instance_crn \
+    --pps-isolation-policy dedicated
+if [ $? -ne 0 ]; then
+    print_error "Failed to create the private path gateway!"
+    abortScript
+fi
+
+#
+# Review the connection request of the Code Engine project
+print_msg "\nWaiting for the connection request of the Code Engine project to show up in the Private Path service '$pps_name' ..."
+COUNTER=0
+binding_id=""
+ce_account_id=""
+while [[ -z "$binding_id" || "$binding_id" == "null" ]]; do
+    sleep 5
+    COUNTER=$((COUNTER + 1))
+    if ((COUNTER > 60)); then
+        ibmcloud is private-path-service-gateway-endpoint-gateway-bindings $pps_name
+        print_error "The connection request did not show up as expected. Perform 'ibmcloud is private-path-service-gateway-endpoint-gateway-bindings $pps_name' for further details."
+        abortScript
+    fi
+    binding=$(ibmcloud is private-path-service-gateway-endpoint-gateway-bindings $pps_name --status pending --output JSON 2>/dev/null | jq -r '(.endpoint_gateway_bindings // .) | .[0]')
+    binding_id=$(echo "$binding" | jq -r '.id')
+    ce_account_id=$(echo "$binding" | jq -r '.account.id')
+done
+echo "Pending connection request '$binding_id' from the Code Engine account '$ce_account_id'"
+
+# Mark all requests of the Code Engine account for review, and deny everybody else
+print_msg "\nCreating an account policy that sets all requests of the Code Engine account '$ce_account_id' to 'review' ..."
+ibmcloud is private-path-service-gateway-account-policy-create $pps_name --account-id $ce_account_id --access-policy review
+if [ $? -ne 0 ]; then
+    print_error "Creating the account policy failed!"
+    abortScript
+fi
+
+print_msg "\nSwitching the default access policy of the Private Path service '$pps_name' to 'deny' ..."
+ibmcloud is private-path-service-gateway-update $pps_name --default-access-policy deny
+if [ $? -ne 0 ]; then
+    print_error "Updating the default access policy failed!"
+    abortScript
+fi
+
+# Permit the connection request of the Code Engine project. The account policy remains 'review'
+print_msg "\nPermitting the pending connection request '$binding_id' ..."
+ibmcloud is private-path-service-gateway-endpoint-gateway-binding-permit $pps_name $binding_id --set-account-policy false
+if [ $? -ne 0 ]; then
+    print_error "Permitting the connection request failed!"
+    abortScript
+fi
+
+print_msg "\nWaiting for the Private Path connection '$ce_vpegatewayconnection_name' to become ready ..."
+COUNTER=0
+while ! [[ $(ibmcloud ce connectivity outbound get -n $ce_vpegatewayconnection_name -o json | jq -r '.status') == "ready" ]]; do
+    sleep 5
+    COUNTER=$((COUNTER + 1))
+    if ((COUNTER > 60)); then
+        ibmcloud ce connectivity outbound get -n $ce_vpegatewayconnection_name -o json
+        print_error "The Private Path connection does not became ready as expected. Perform 'ibmcloud ce connectivity outbound get -n $ce_vpegatewayconnection_name -o json' for further details."
+        abortScript
+    fi
+done
+echo "Private Path connection '$ce_vpegatewayconnection_name' is ready, now!"
+
+#
+# Disallow all outbound traffic of the Code Engine project, by removing the default allowed destination 'allow-all' (0.0.0.0/0).
+# Project internal communication and the Private Path connection are always allowed.
+print_msg "\nDisallowing all outbound traffic of the Code Engine project '$ce_project_name' ..."
+ibmcloud ce connectivity outbound delete --name allow-all --force
+if [ $? -ne 0 ]; then
+    print_error "Failed to remove the allowed outbound destination 'allow-all'!"
+    abortScript
+fi
+
+print_msg "\nListing the allowed outbound destinations of the Code Engine project ..."
+ibmcloud ce connectivity outbound list
+
+print_msg "\nPrinting source code of the deployed job:"
+cat ce-job/job.mjs
+echo ""
+
+#
+# Verifying the end-to-end flow
+print_msg "\nSubmitting a job run, that tests routing through the dedicated outbound gateway with SNI listener policies ..."
+ibmcloud ce jobrun submit --name $ce_jobrun_name --job $ce_job_name --wait
+jobrun_rc=$?
+
+print_msg "\nPrinting the logs of the job run '$ce_jobrun_name' ..."
+jobrun_logs=$(ibmcloud ce jobrun logs --jobrun $ce_jobrun_name)
+echo "$jobrun_logs"
+
+if [[ $jobrun_rc -ne 0 ]] || \
+   ! echo "$jobrun_logs" | grep -q "OK: The direct request got blocked" || \
+   ! echo "$jobrun_logs" | grep -q "OK: Request to https://www.google.com was successfully routed through the outbound gateway (FQDN)" || \
+   ! echo "$jobrun_logs" | grep -q "OK: Request to https://httpbin.org was successfully routed through the outbound gateway (FQDN)" || \
+   ! echo "$jobrun_logs" | grep -q "OK: Request to https://www.google.com was successfully routed through the outbound gateway (IP)" || \
+   ! echo "$jobrun_logs" | grep -q "OK: Request to https://httpbin.org was successfully routed through the outbound gateway (IP)" || \
+   ! echo "$jobrun_logs" | grep -q "OK: Request to https://www.nasa.gov failed as expected"; then
+    print_error "The job run did not behave as expected!"
+    abortScript
+fi
+
+pgw_ip_address=$(ibmcloud is public-gateway $pgw_name --output json | jq -r '.floating_ip.address')
+
+print_msg "\nBefore cleaning up, this end-to-end sample created the following set of IBM Cloud resources:"
+ibmcloud resource service-instances --type all -g $resource_group_name
+
+if [[ "${CLEANUP_ON_SUCCESS}" == true ]]; then
+    print_msg "\nCleaning up the created IBM Cloud resources ..."
+    clean
+else
+    print_msg "\nSkipping deletion of the created IBM Cloud resources. Please be aware that the created resources will occur costs in your account."
+    echo "$ ibmcloud resource service-instances --type all -g $resource_group_name"
+    ibmcloud resource service-instances --type all -g $resource_group_name
+
+    print_msg "\nAll requests of the job towards external services leave the VPC through the Public gateway. The external services see the stable source IP address '$pgw_ip_address', which can be allowlisted."
+    print_msg "\nFollowing commands can be used to further play around with the sample setup:"
+    echo "1. Submit another job run: 'ibmcloud ce jobrun submit --job $ce_job_name'"
+    echo "2. Private Path service configuration https://cloud.ibm.com/infrastructure/network/privatePathServices/${REGION}~${pps_instance_id}/overview"
+    echo "3. Inspect the Code Engine project setup https://cloud.ibm.com/codeengine/project/$REGION/$project_guid"
+    echo "4. Tear down the sample setup: './run clean'"
+fi
+
+print_success "\n=========================================="
+print_success " SUCCESS"
+print_success "==========================================\n"
