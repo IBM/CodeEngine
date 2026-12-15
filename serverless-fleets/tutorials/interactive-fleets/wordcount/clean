@@ -1,0 +1,83 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# clean — delete everything ./deploy created: function, API token secret, fleet,
+# buildruns, trusted profile and, with --images, the task images. The bucket
+# content stays (README, "Security and retention").
+#
+# Usage: ./clean [-y] [--images]
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+step() { echo; echo "═══ $* ═══"; }
+ok()   { echo "✔  $*"; }
+warn() { echo "⚠  $*" >&2; }
+die()  { echo "✘  $*" >&2; exit 1; }
+
+NAME_PREFIX="${NAME_PREFIX:-interactive-wordcount}"
+FLEET_NAME="${NAME_PREFIX}"
+FN_NAME="${NAME_PREFIX}-fn"
+AUTH_SECRET_NAME="${NAME_PREFIX}-fn-auth"
+TRUSTED_PROFILE_NAME="${NAME_PREFIX}-fn-access"
+BUILDRUN_PREFIX="${NAME_PREFIX}-build-"
+IMAGE_REPO="${NAME_PREFIX}-task"
+
+ASSUME_YES=0
+DELETE_IMAGES=0
+for arg in "$@"; do
+  case "${arg}" in
+    -y|--yes)  ASSUME_YES=1 ;;
+    --images)  DELETE_IMAGES=1 ;;
+    -h|--help) echo "Usage: ./clean [-y|--yes] [--images]"; exit 0 ;;
+    *)         die "Unknown option: ${arg}" ;;
+  esac
+done
+[[ "${ASSUME_YES}" == "1" || -t 0 ]] || die "No terminal for confirmation prompts; use -y"
+for tool in ibmcloud jq; do type -P "${tool}" >/dev/null || die "${tool} is required"; done
+ibmcloud ce project current >/dev/null 2>&1 || die "Select a project: ibmcloud ce project select --name <project>"
+
+FAILURES=0
+run() {  # run <command...> — asks first unless -y
+  if [[ "${ASSUME_YES}" == "1" ]]; then
+    echo "\$ $*"
+  else
+    local answer
+    read -r -p "Run '$(printf '%q ' "$@")'? [y/N/q] " answer </dev/tty
+    case "${answer}" in
+      [yY]*) ;;
+      [qQ]*) warn "Aborted"; exit 0 ;;
+      *)     warn "Skipped"; return 0 ;;
+    esac
+  fi
+  if "$@"; then ok "Done"; else warn "Failed: $*"; FAILURES=$((FAILURES + 1)); fi
+}
+
+step "Function, secret and fleet"
+run ibmcloud ce fn delete --name "${FN_NAME}" --force --ignore-not-found
+run ibmcloud ce secret delete --name "${AUTH_SECRET_NAME}" --force --ignore-not-found
+FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r --arg n "${FLEET_NAME}" 'first(.fleets[]? | select(.name == $n) | .id) // empty')
+if [[ -n "${FLEET_ID}" ]]; then run ibmcloud ce fleet delete --id "${FLEET_ID}" --force; else echo "No fleet ${FLEET_NAME}"; fi
+
+step "Buildruns"
+while read -r name; do
+  [[ -z "${name}" ]] || run ibmcloud ce buildrun delete --name "${name}" --force
+done < <(ibmcloud ce buildrun list --output json \
+         | jq -r --arg p "${BUILDRUN_PREFIX}" '.build_runs[]?.name | select(startswith($p))')
+
+step "Trusted profile"
+if ibmcloud iam trusted-profile "${TRUSTED_PROFILE_NAME}" >/dev/null 2>&1; then
+  run ibmcloud iam trusted-profile-delete "${TRUSTED_PROFILE_NAME}" --force
+else
+  echo "No trusted profile ${TRUSTED_PROFILE_NAME}"
+fi
+
+if [[ "${DELETE_IMAGES}" == "1" ]]; then
+  step "Task images"
+  [[ -n "${ICR_NAMESPACE:-}" ]] || die "ICR_NAMESPACE must be set to delete images"
+  while read -r image; do
+    [[ -z "${image}" ]] || run ibmcloud cr image-rm "${image}"
+  done < <(ibmcloud cr image-list --restrict "${ICR_NAMESPACE}/${IMAGE_REPO}" --format '{{ .Repository }}:{{ .Tag }}')
+fi
+
+echo
+(( FAILURES == 0 )) || die "${FAILURES} step(s) failed"
+ok "Cleanup completed"

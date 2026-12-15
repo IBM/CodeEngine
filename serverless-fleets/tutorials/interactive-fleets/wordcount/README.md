@@ -1,0 +1,118 @@
+# interactive-wordcount
+
+A simple example of an HTTP API on IBM Code Engine Fleets: a fleet task counts the words
+and characters of a text.
+
+```mermaid
+flowchart LR
+    Caller -->|"POST /tasks<br/>GET /tasks/{task_id}"| Fn["Function<br/>function/__main__.py"]
+    Fn -->|"add_tasks<br/>args = [text]"| Task["Fleet task<br/>task-container/entrypoint.py"]
+    Task -->|"COS mount:<br/>&lt;task_id&gt;.json"| COS[(COS bucket of<br/>fleet-output-store)]
+    Fn -->|"read result"| COS
+```
+
+## Deployment
+
+Prerequisites:
+
+- IBM Cloud CLI with the `code-engine` plugin, `jq`, `openssl`, `curl`
+- The fleet sandbox from [`../../../init-fleet-sandbox`](../../../init-fleet-sandbox)
+- A selected project: `ibmcloud ce project select --name <project>`
+
+```bash
+export ICR_NAMESPACE=<namespace>
+./deploy
+```
+
+`deploy` builds the task image and creates the fleet, a trusted profile (**Writer** on
+the project, **Object Reader** on the bucket), an API token and the function. It keeps an
+existing fleet.
+
+| Variable                              | Default                     | Description                                    |
+| ------------------------------------- | --------------------------- | ---------------------------------------------- |
+| `ICR_NAMESPACE`                       | **required**                | Container registry namespace                   |
+| `ICR_REGISTRY`                        | `private.de.icr.io`         | Registry host                                  |
+| `REGISTRY_SECRET`                     | `ce-auto-icr-private-eu-de` | Registry secret for build and fleet            |
+| `NAME_PREFIX`                         | `interactive-wordcount`     | Prefix of all resource names                   |
+| `COS_PREFIX`                          | `interactive-wordcount`     | Folder for results in the bucket               |
+| `COS_INSTANCE_NAME`                   | the only COS instance       | COS instance of the bucket                     |
+| `FLEET_CPU` / `FLEET_MEMORY`          | `1` / `2G`                  | Per task                                       |
+| `FLEET_MIN_SCALE` / `FLEET_MAX_SCALE` | `0` / `2`                   | Tasks in parallel; `0` costs nothing when idle |
+| `FLEET_SCALE_DOWN_DELAY`              | `300`                       | Idle seconds before workers are removed        |
+
+## API
+
+```bash
+FN_URL=$(ibmcloud ce fn get --name interactive-wordcount-fn --output json | jq -r .endpoint)
+API_TOKEN=$(ibmcloud ce secret get --name interactive-wordcount-fn-auth --decode --output json | jq -r .data.API_TOKEN)
+
+# 200 with word_count 3, or 202 {"task_id"}
+curl -i -X POST "$FN_URL/tasks" -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"text": "Hello fleet world"}'
+# waits again; repeat on 202
+curl -i "$FN_URL/tasks/<task_id>" -H "Authorization: Bearer $API_TOKEN"
+```
+
+| Request                | Does                                                                      |
+| ---------------------- | ------------------------------------------------------------------------- |
+| `POST /tasks`          | Passes `{"text": "…"}` (max. 64 KiB) to a new fleet task and waits for it |
+| `GET /tasks/{task_id}` | Waits for the result of a running task                                    |
+
+Both answer the same, and responses about a task carry `Content-Location: /tasks/{task_id}`:
+
+| Code | Body                                                                             |
+| ---- | -------------------------------------------------------------------------------- |
+| 200  | `{"task_id", "status": "completed", "result", "finished_at", "processing_node"}` |
+| 202  | `{"task_id"}`: still running, or an unknown task id                              |
+| 400  | `{"error"}`: invalid request                                                      |
+| 401  | Missing or wrong API token                                                       |
+| 404  | Unknown path                                                                     |
+| 405  | Wrong method                                                                     |
+| 502  | IAM, Code Engine API or COS failed                                               |
+
+`POST` and `GET` poll COS every 2 s until 15 s before the function's time limit of
+120 s, then answer 202. If the fleet was idle for longer than `FLEET_SCALE_DOWN_DELAY`,
+it has no worker left: the first request starts one, which takes a few minutes.
+
+## How it works
+
+1. `POST /tasks` adds one fleet task with index `<task_id>` and the text as argument. The
+   task reads its `<task_id>` from `CE_TASK_INDEX`, which Code Engine sets.
+2. The task counts words and characters and writes `<COS_PREFIX>/<task_id>.json` to the
+   COS mount. If the task crashes, nothing is written and the request stays at 202.
+3. The function reads that file.
+
+The fleet also works without the function: add a task directly, and it writes its result
+to the bucket as usual. Reading the result needs the `cloud-object-storage` CLI plugin:
+
+```bash
+FLEET_ID=$(ibmcloud ce fleet list --output json | jq -r '.fleets[] | select(.name == "interactive-wordcount") | .id')
+BUCKET=$(ibmcloud ce pds get --name fleet-output-store --output json | jq -r .data.bucket_name)
+
+echo '{"idx": "manual-1", "args": ["Hello fleet world"]}' > task.jsonl
+ibmcloud ce fleet task create --fleet-id "$FLEET_ID" --tasks-from-local-file task.jsonl
+
+# wait until the task succeeded
+ibmcloud ce fleet task list --fleet-id "$FLEET_ID"
+ibmcloud cos object-get --bucket "$BUCKET" --key interactive-wordcount/manual-1.json manual-1.json
+```
+
+## Security and retention
+
+- The API token is the only protection of the public function.
+- The trusted profile may add tasks to every fleet of the project and read the bucket.
+- Results stay in the bucket; add a COS lifecycle rule for `interactive-wordcount/` or
+  delete them yourself.
+
+## Cleanup
+
+`clean` deletes everything `deploy` created (function, API token secret, fleet, buildruns and trusted profile); the bucket content stays.
+
+```bash
+# asks before every step
+./clean
+# no questions
+./clean -y
+# also delete the task images
+ICR_NAMESPACE=<ns> ./clean -y --images
+```
